@@ -48,6 +48,27 @@
     /* =====================================================================
        ระบบ Theme Engine (เริ่มต้น: กรุงไทยบลู Krungthai Blue #005BAA / #00AEEF)
        ===================================================================== */
+    * {
+  -webkit-tap-highlight-color: transparent;
+}
+
+html, body, button, input, select, textarea, .swal2-popup {
+  font-family: 'K2D', sans-serif;
+}
+
+/* ล็อกฟอนต์ให้ Font Awesome 6 ทำงานปกติ */
+.fa, .fa-solid, .fas {
+  font-family: "Font Awesome 6 Free" !important;
+  font-weight: 900;
+}
+.fa-regular, .far {
+  font-family: "Font Awesome 6 Free" !important;
+  font-weight: 400;
+}
+.fa-brands, .fab {
+  font-family: "Font Awesome 6 Brands" !important;
+  font-weight: 400;
+}
     :root, [data-theme="ktb"] {
       --theme-primary-rgb: 0 91 170;     /* #005BAA */
       --theme-secondary-rgb: 0 174 239;  /* #00AEEF */
