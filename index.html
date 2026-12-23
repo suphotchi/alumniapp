@@ -1,0 +1,2096 @@
+/**
+ * ============================================================================
+ * ระบบบริหารจัดการเงินกองทุนรุ่นแบบออนไลน์ (Class/Alumni Fund Management System)
+ * Backend: Google Apps Script (Web App /exec)
+ * Storage: Google Sheets + Google Drive
+ * Author: Senior Full-Stack System Architect
+ * ============================================================================
+ * วิธีใช้งานเริ่มต้น:
+ * 1. สร้าง Google Sheet ใหม่ -> Extensions -> Apps Script
+ * 2. วางโค้ดทั้งหมดลงใน Code.gs แล้วบันทึก
+ * 3. เลือกฟังก์ชัน `setupDatabase` แล้วกด Run เพื่อสร้าง Sheet, Folder และข้อมูลเริ่มต้น
+ * 4. Deploy -> New deployment -> Web app -> Execute as: Me / Who has access: Anyone
+ * 5. คัดลอก URL (/exec) ไปใส่ในตัวแปร `APP_CONFIG.GAS_WEB_APP_URL` ในไฟล์ index.html
+ *
+ * หมายเหตุความปลอดภัย:
+ * - ตั้งค่า Script Property `GEMINI_API_KEY` หากต้องการเปิดใช้ AI OCR ฝั่ง Server (ทางเลือก)
+ * - เปลี่ยนรหัสผ่านบัญชี Admin เริ่มต้นทันทีหลังติดตั้งใช้งานจริง!
+ */
+
+// ชื่อแผ่นงานทั้ง 8 แผ่น
+const SHEETS = {
+  MEMBERS: 'Members',
+  TRANSACTIONS: 'Transactions',
+  LOANS: 'Loans',
+  SETTINGS: 'Settings',
+  NOTIFICATIONS: 'Notifications',
+  AUDIT_LOGS: 'AuditLogs',
+  OTP_REQUESTS: 'OTP_Requests',
+  BACKUP_LOGS: 'BackupLogs'
+};
+
+// โครงสร้าง Header ของแต่ละแผ่นงาน
+const SCHEMA = {
+  Members: [
+    'member_id', 'prefix', 'full_name', 'nickname', 'id_card_hash', 'id_card_masked',
+    'birth_date', 'address', 'workplace', 'occupation', 'phone', 'email', 'line_id',
+    'emergency_contact', 'beneficiary', 'photo_url', 'password_hash', 'salt', 'role',
+    'status', 'total_contribution', 'created_at', 'updated_at', 'last_login_at', 'pdpa_consent'
+  ],
+  Transactions: [
+    'tx_id', 'tx_date', 'tx_type', 'member_id', 'member_name', 'loan_id',
+    'period_month', 'amount', 'flow_direction', 'payment_method', 'slip_ref_no',
+    'slip_url', 'bank_account_info', 'ocr_raw_text', 'description', 'status',
+    'verified_by', 'verified_at', 'created_at'
+  ],
+  Loans: [
+    'loan_id', 'member_id', 'member_name', 'principal_amount', 'remaining_principal',
+    'interest_type', 'annual_interest_rate', 'term_months', 'monthly_payment',
+    'late_penalty_rate', 'total_interest_paid', 'total_principal_paid', 'paid_installments',
+    'purpose', 'guarantor_name', 'schedule_json', 'status', 'requested_at',
+    'approved_by', 'approved_at', 'due_date_next'
+  ],
+  Settings: [
+    'setting_key', 'setting_value', 'category', 'description', 'updated_at', 'updated_by'
+  ],
+  Notifications: [
+    'notif_id', 'title', 'message', 'category', 'severity', 'target_role',
+    'target_member_id', 'read_by_json', 'related_id', 'created_at'
+  ],
+  AuditLogs: [
+    'log_id', 'timestamp', 'actor_id', 'actor_name', 'actor_role', 'action',
+    'module', 'target_id', 'old_value_json', 'new_value_json', 'summary'
+  ],
+  OTP_Requests: [
+    'otp_id', 'email', 'purpose', 'otp_hash', 'member_id', 'expires_at', 'used', 'attempts', 'created_at'
+  ],
+  BackupLogs: [
+    'backup_id', 'file_name', 'file_id', 'file_url', 'folder_url', 'triggered_by', 'size_info', 'created_at'
+  ]
+};
+
+// การตั้งค่าความลับเฉพาะฝั่งเซิร์ฟเวอร์ (ห้ามส่งให้ผู้ใช้ทั่วไป)
+const SECRET_SETTING_KEYS = [
+  'line_channel_access_token',
+  'telegram_bot_token',
+  'slip_api_key'
+];
+
+// ============================================================================
+// 1. จุดรับคำขอ HTTP (CORS-Safe Routing)
+// ============================================================================
+
+/**
+ * รองรับ GET Request (ตรวจสอบสถานะ / ดึงรายงานสาธารณะ / Bootstrap)
+ */
+function doGet(e) {
+  try {
+    const params = (e && e.parameter) ? e.parameter : {};
+    const action = String(params.action || 'health');
+    const result = routeAction_(action, params);
+    return jsonResponse_({ success: true, data: result });
+  } catch (err) {
+    return jsonResponse_({
+      success: false,
+      error: err.message || 'เกิดข้อผิดพลาดที่ไม่คาดคิดฝั่งเซิร์ฟเวอร์',
+      code: err.code || 'SERVER_ERROR'
+    });
+  }
+}
+
+/**
+ * รองรับ POST Request (แนะนำส่ง Content-Type: text/plain;charset=utf-8 เพื่อหลีกเลี่ยง CORS Preflight)
+ */
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  let hasLock = false;
+  try {
+    let body = {};
+    if (e && e.postData && e.postData.contents) {
+      body = JSON.parse(e.postData.contents);
+    }
+    const action = String(body.action || '');
+    const payload = body.payload || {};
+    const token = String(body.token || '');
+
+    // คำสั่งที่เขียนข้อมูลจำเป็นต้องใช้ Lock ป้องกันเขียนชนกัน
+    const readOnlyActions = [
+      'health', 'getPublicBootstrap', 'getPublicReport', 'getDashboardData',
+      'getSettings', 'getAuditLogs', 'getBackupHistory', 'ocrGemini'
+    ];
+    if (readOnlyActions.indexOf(action) === -1) {
+      lock.waitLock(15000);
+      hasLock = true;
+    }
+
+    const result = routeAction_(action, payload, token);
+    return jsonResponse_({ success: true, data: result });
+  } catch (err) {
+    return jsonResponse_({
+      success: false,
+      error: err.message || 'ไม่สามารถดำเนินการได้ กรุณาลองใหม่อีกครั้ง',
+      code: err.code || 'SERVER_ERROR'
+    });
+  } finally {
+    if (hasLock) {
+      try { lock.releaseLock(); } catch (_) {}
+    }
+  }
+}
+
+/**
+ * สร้าง JSON Response ผ่าน ContentService
+ */
+function jsonResponse_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * ตัวกำหนดเส้นทาง API Actions ทั้งหมด
+ */
+function routeAction_(action, payload, token) {
+  switch (action) {
+    case 'health':
+      return { ok: true, version: '2.0.0', serverTime: nowIso_() };
+
+    case 'getPublicBootstrap':
+      return handleGetPublicBootstrap_();
+
+    case 'getPublicReport':
+      return handleGetPublicReport_(payload);
+
+    case 'register':
+      return handleRegister_(payload);
+
+    case 'verifyOtp':
+      return handleVerifyOtp_(payload);
+
+    case 'resendOtp':
+      return handleResendOtp_(payload);
+
+    case 'login':
+      return handleLogin_(payload);
+
+    case 'demoLogin':
+      return handleDemoLogin_(payload);
+
+    case 'logout':
+      return { ok: true };
+
+    case 'getDashboardData':
+      return handleGetDashboardData_(requireAuth_(token));
+
+    case 'uploadFile':
+      // อนุญาตให้ผู้สมัครใหม่อัปโหลดรูปโปรไฟล์ก่อน login ได้ แต่จำกัดเฉพาะ category ที่กำหนด
+      return handleUploadFile_(payload, token);
+
+    case 'updateProfile':
+      return handleUpdateProfile_(requireAuth_(token), payload);
+
+    case 'changePassword':
+      return handleChangePassword_(requireAuth_(token), payload);
+
+    case 'approveMember':
+      return handleReviewMember_(requireRole_(token, ['Admin']), payload, 'Active');
+
+    case 'rejectMember':
+      return handleReviewMember_(requireRole_(token, ['Admin']), payload, 'Rejected');
+
+    case 'updateMemberRole':
+      return handleUpdateMemberRole_(requireRole_(token, ['Admin']), payload);
+
+    case 'submitContribution':
+      return handleSubmitContribution_(requireAuth_(token), payload);
+
+    case 'verifyTransaction':
+      return handleVerifyTransaction_(requireRole_(token, ['Admin']), payload);
+
+    case 'recordManualTransaction':
+      return handleRecordManualTransaction_(requireRole_(token, ['Admin']), payload);
+
+    case 'requestLoan':
+      return handleRequestLoan_(requireAuth_(token), payload);
+
+    case 'reviewLoan':
+      return handleReviewLoan_(requireRole_(token, ['Admin']), payload);
+
+    case 'recordLoanPayment':
+      return handleRecordLoanPayment_(requireRole_(token, ['Admin']), payload);
+
+    case 'markNotificationRead':
+      return handleMarkNotificationRead_(requireAuth_(token), payload);
+
+    case 'markAllNotificationsRead':
+      return handleMarkAllNotificationsRead_(requireAuth_(token));
+
+    case 'getSettings':
+      return handleGetSettings_(tryAuth_(token));
+
+    case 'saveSettings':
+      return handleSaveSettings_(requireRole_(token, ['Admin']), payload);
+
+    case 'getAuditLogs':
+      return handleGetAuditLogs_(requireRole_(token, ['Admin', 'Auditor']), payload);
+
+    case 'backupDatabase':
+      return handleBackupDatabase_(requireRole_(token, ['Admin']));
+
+    case 'getBackupHistory':
+      return handleGetBackupHistory_(requireRole_(token, ['Admin', 'Auditor']));
+
+    case 'testWebhook':
+      return handleTestWebhook_(requireRole_(token, ['Admin']), payload);
+
+    case 'ocrGemini':
+      return handleOcrGemini_(payload);
+
+    default:
+      throw appError_('ไม่พบคำสั่ง API ที่ร้องขอ: ' + action, 'UNKNOWN_ACTION');
+  }
+}
+
+// ============================================================================
+// 2. การติดตั้งฐานข้อมูลอัตโนมัติ (setupDatabase)
+// ============================================================================
+
+/**
+ * กดรันฟังก์ชันนี้ครั้งเดียวเพื่อสร้าง Sheet ทั้ง 8 แผ่น โฟลเดอร์ Drive และข้อมูลตัวอย่างเริ่มต้น
+ */
+function setupDatabase() {
+  const ss = getSpreadsheet_();
+
+  // สร้าง/ตรวจสอบ Sheet และ Header ทั้งหมด
+  Object.keys(SCHEMA).forEach(function (sheetName) {
+    let sheet = ss.getSheetByName(sheetName);
+    if (!sheet) {
+      sheet = ss.insertSheet(sheetName);
+    }
+    const headers = SCHEMA[sheetName];
+    if (sheet.getLastRow() === 0) {
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      sheet.getRange(1, 1, 1, headers.length)
+        .setFontWeight('bold')
+        .setBackground('#005BAA')
+        .setFontColor('#FFFFFF');
+      sheet.setFrozenRows(1);
+    }
+  });
+
+  // ตั้งค่า Session Secret ใน ScriptProperties สำหรับเซ็น Token
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('TOKEN_SECRET')) {
+    props.setProperty('TOKEN_SECRET', Utilities.getUuid() + '-' + Utilities.getUuid());
+  }
+
+  // สร้างโฟลเดอร์ Google Drive เริ่มต้น
+  const folders = ensureDriveFolders_();
+
+  // Seed Settings เริ่มต้นหากยังว่าง
+  const existingSettings = getAllRows_(SHEETS.SETTINGS);
+  if (existingSettings.length === 0) {
+    const now = nowIso_();
+    const defaults = [
+      ['fund_name', 'กองทุนรุ่นศิษย์เก่าวิศวกรรมศาสตร์ รุ่นที่ 25', 'GENERAL', 'ชื่อกองทุนรุ่น'],
+      ['institution_name', 'มหาวิทยาลัยเทคโนโลยีตัวอย่าง', 'GENERAL', 'ชื่อสถาบัน'],
+      ['institution_address', '123 ถนนพหลโยธิน แขวงลาดยาว เขตจตุจักร กรุงเทพฯ 10900', 'GENERAL', 'ที่อยู่สถาบันสำหรับหัวรายงาน'],
+      ['institution_phone', '02-555-0199', 'GENERAL', 'เบอร์โทรศัพท์ติดต่อกองทุน'],
+      ['logo_url', 'https://placehold.co/160x160/005BAA/FFFFFF?text=FUND', 'APPEARANCE', 'URL โลโก้กองทุน'],
+      ['bg_url', '', 'APPEARANCE', 'URL ภาพพื้นหลัง (เว้นว่างใช้พื้นหลังไล่สี)'],
+      ['theme_id', 'ktb', 'APPEARANCE', 'ธีมสีเริ่มต้น (ktb/emerald/gold/indigo/rosegold)'],
+      ['color_mode', 'light', 'APPEARANCE', 'โหมดแสง (light/dark/auto)'],
+      ['line_group_qr_url', '', 'INTEGRATION', 'URL รูป QR Code กลุ่ม Line OA'],
+      ['line_group_link', 'https://line.me/R/ti/g/alumni-fund-demo', 'INTEGRATION', 'ลิงก์เข้าร่วมกลุ่ม Line'],
+      ['telegram_group_qr_url', '', 'INTEGRATION', 'URL รูป QR Code กลุ่ม Telegram'],
+      ['telegram_group_link', 'https://t.me/alumni_fund_demo', 'INTEGRATION', 'ลิงก์เข้าร่วมกลุ่ม Telegram'],
+      ['monthly_contribution', '500', 'FINANCE', 'ยอดเงินสะสมมาตรฐานต่อเดือน (บาท)'],
+      ['treasurer_name', 'นายวีรวัฒน์ สุขสม', 'FINANCE', 'ชื่อเหรัญญิก (แสดงท้ายรายงาน)'],
+      ['treasurer_title', 'เหรัญญิกกองทุนรุ่น', 'FINANCE', 'ตำแหน่งผู้ลงนามฝั่งเหรัญญิก'],
+      ['auditor_name', 'นางสาวศิริพร รอบคอบ', 'FINANCE', 'ชื่อผู้ตรวจสอบเงินกองทุน'],
+      ['auditor_title', 'ผู้ตรวจสอบเงินกองทุน', 'FINANCE', 'ตำแหน่งผู้ลงนามฝั่งผู้ตรวจสอบ'],
+      ['bank_name', 'ธนาคารกรุงไทย', 'FINANCE', 'ธนาคารบัญชีรับเงินกองทุน'],
+      ['bank_account_no', '019-1-23456-7', 'FINANCE', 'เลขบัญชีกองทุน'],
+      ['bank_account_name', 'กองทุนรุ่นศิษย์เก่าวิศวกรรม รุ่น 25', 'FINANCE', 'ชื่อบัญชีรับเงิน'],
+      ['default_interest_type', 'EFFECTIVE', 'FINANCE', 'รูปแบบดอกเบี้ยเริ่มต้น (EFFECTIVE/FLAT)'],
+      ['default_interest_rate', '6', 'FINANCE', 'อัตราดอกเบี้ยเริ่มต้น (% ต่อปี)'],
+      ['default_late_penalty_rate', '1.5', 'FINANCE', 'ค่าปรับล่าช้า (% ต่อเดือน)'],
+      ['demo_mode_enabled', 'TRUE', 'SECURITY', 'เปิดโหมดจำลองเพื่อทดสอบ 3 สิทธิ์ (TRUE/FALSE)'],
+      ['line_channel_access_token', '', 'INTEGRATION', 'LINE Messaging API Channel Access Token'],
+      ['line_target_group_id', '', 'INTEGRATION', 'LINE Group ID สำหรับรับแจ้งเตือน'],
+      ['telegram_bot_token', '', 'INTEGRATION', 'Telegram Bot Token'],
+      ['telegram_chat_id', '', 'INTEGRATION', 'Telegram Chat ID'],
+      ['slip_api_url', '', 'INTEGRATION', 'URL Slip Check API ภายนอก (ไม่บังคับ)'],
+      ['slip_api_key', '', 'INTEGRATION', 'API Key สำหรับ Slip Check API'],
+      ['dev_photo_url', 'https://placehold.co/160x160/00AEEF/FFFFFF?text=DEV', 'DEVELOPER', 'รูปโปรไฟล์ผู้พัฒนา'],
+      ['dev_name', 'คุณพัฒนกร ระบบดี', 'DEVELOPER', 'ชื่อ-สกุล ผู้พัฒนา'],
+      ['dev_position', 'Senior Full-Stack Architect', 'DEVELOPER', 'ตำแหน่งผู้พัฒนา'],
+      ['dev_phone', '081-999-8877', 'DEVELOPER', 'เบอร์โทรศัพท์ผู้พัฒนา'],
+      ['dev_email', 'dev.alumnifund@example.com', 'DEVELOPER', 'อีเมลผู้พัฒนา'],
+      ['dev_line_id', '@alumnifund.dev', 'DEVELOPER', 'Line ID ผู้พัฒนา'],
+      ['drive_root_folder_id', folders.rootId, 'SYSTEM', 'ID โฟลเดอร์หลัก Google Drive'],
+      ['last_backup_at', '', 'SYSTEM', 'วันเวลาสำรองข้อมูลล่าสุด']
+    ];
+    const rows = defaults.map(function (d) {
+      return [d[0], d[1], d[2], d[3], now, 'SYSTEM'];
+    });
+    ss.getSheetByName(SHEETS.SETTINGS).getRange(2, 1, rows.length, 6).setValues(rows);
+  }
+
+  // Seed สมาชิกเริ่มต้น 4 คน (Admin, Auditor, Active Member, Pending Member)
+  const existingMembers = getAllRows_(SHEETS.MEMBERS);
+  if (existingMembers.length === 0) {
+    const now = nowIso_();
+    const seedMembers = [
+      {
+        id: 'MEM-2026-0001', prefix: 'นาย', full_name: 'วีรวัฒน์ สุขสม', nickname: 'วัฒน์',
+        id_card: '1100100123456', birth_date: '1990-02-14', address: '12/3 ถ.วิภาวดี กทม.',
+        workplace: 'บมจ. ธนพัฒนา', occupation: 'ผู้จัดการโครงการ', phone: '0811112222',
+        email: 'admin@alumni.fund', line_id: 'wat.admin', emergency: 'กมล สุขสม (0812223333)',
+        beneficiary: 'กมล สุขสม (มารดา)', role: 'Admin', status: 'Active', total: 6000, pass: 'Admin@1234'
+      },
+      {
+        id: 'MEM-2026-0002', prefix: 'นางสาว', full_name: 'ศิริพร รอบคอบ', nickname: 'พร',
+        id_card: '1100200234567', birth_date: '1991-06-20', address: '45/9 ถ.ลาดพร้าว กทม.',
+        workplace: 'สำนักงานบัญชีเที่ยงธรรม', occupation: 'ผู้สอบบัญชีรับอนุญาต', phone: '0822223333',
+        email: 'auditor@alumni.fund', line_id: 'porn.audit', emergency: 'สมชาย รอบคอบ (0823334444)',
+        beneficiary: 'สมชาย รอบคอบ (บิดา)', role: 'Auditor', status: 'Active', total: 6000, pass: 'Audit@1234'
+      },
+      {
+        id: 'MEM-2026-0003', prefix: 'นาย', full_name: 'กิตติพงศ์ พัฒนากูล', nickname: 'กิต',
+        id_card: '1100300345678', birth_date: '1990-11-05', address: '88 หมู่ 4 อ.เมือง เชียงใหม่',
+        workplace: 'บจก. นวัตกรรมไทย', occupation: 'วิศวกรระบบ', phone: '0833334444',
+        email: 'member@alumni.fund', line_id: 'kit.eng', emergency: 'พิมพ์ใจ พัฒนากูล (0834445555)',
+        beneficiary: 'พิมพ์ใจ พัฒนากูล (คู่สมรส)', role: 'Member', status: 'Active', total: 5500, pass: 'Member@1234'
+      },
+      {
+        id: 'MEM-2026-0004', prefix: 'นางสาว', full_name: 'ณัฐธิดา แสงทอง', nickname: 'นัท',
+        id_card: '1100400456789', birth_date: '1991-09-12', address: '99 ถ.มิตรภาพ ขอนแก่น',
+        workplace: 'รพ.ศูนย์สุขภาพ', occupation: 'วิศวกรชีวการแพทย์', phone: '0844445555',
+        email: 'nat.pending@alumni.fund', line_id: 'nat.thida', emergency: 'ประสิทธิ์ แสงทอง (0845556666)',
+        beneficiary: 'ประสิทธิ์ แสงทอง (บิดา)', role: 'Member', status: 'Pending', total: 0, pass: 'Nat@1234'
+      }
+    ];
+
+    seedMembers.forEach(function (m) {
+      const salt = randomHex_(16);
+      appendObject_(SHEETS.MEMBERS, {
+        member_id: m.id,
+        prefix: m.prefix,
+        full_name: m.full_name,
+        nickname: m.nickname,
+        id_card_hash: sha256Hex_(m.id_card),
+        id_card_masked: maskIdCard_(m.id_card),
+        birth_date: m.birth_date,
+        address: m.address,
+        workplace: m.workplace,
+        occupation: m.occupation,
+        phone: m.phone,
+        email: m.email.toLowerCase(),
+        line_id: m.line_id,
+        emergency_contact: m.emergency,
+        beneficiary: m.beneficiary,
+        photo_url: 'https://placehold.co/160x160/005BAA/FFFFFF?text=' + encodeURIComponent(m.nickname),
+        password_hash: hashPassword_(m.pass, salt),
+        salt: salt,
+        role: m.role,
+        status: m.status,
+        total_contribution: m.total,
+        created_at: now,
+        updated_at: now,
+        last_login_at: now,
+        pdpa_consent: 'TRUE'
+      });
+    });
+
+    // Seed รายการธุรกรรมตัวอย่าง
+    const curMonth = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM');
+    const prevMonthDate = new Date();
+    prevMonthDate.setMonth(prevMonthDate.getMonth() - 1);
+    const prevMonth = Utilities.formatDate(prevMonthDate, 'Asia/Bangkok', 'yyyy-MM');
+    const todayStr = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd');
+    const prevDateStr = Utilities.formatDate(prevMonthDate, 'Asia/Bangkok', 'yyyy-MM-dd');
+
+    const seedTx = [
+      { id: 'TX-SEED-0001', date: prevDateStr, type: 'CONTRIBUTION', mid: 'MEM-2026-0001', mname: 'วีรวัฒน์ สุขสม', period: prevMonth, amt: 6000, dir: 'IN', ref: 'SEED-REF-001', desc: 'เงินสะสมยกยอดและประจำเดือน', status: 'Approved' },
+      { id: 'TX-SEED-0002', date: prevDateStr, type: 'CONTRIBUTION', mid: 'MEM-2026-0002', mname: 'ศิริพร รอบคอบ', period: prevMonth, amt: 6000, dir: 'IN', ref: 'SEED-REF-002', desc: 'เงินสะสมยกยอดและประจำเดือน', status: 'Approved' },
+      { id: 'TX-SEED-0003', date: prevDateStr, type: 'CONTRIBUTION', mid: 'MEM-2026-0003', mname: 'กิตติพงศ์ พัฒนากูล', period: prevMonth, amt: 5500, dir: 'IN', ref: 'SEED-REF-003', desc: 'เงินสะสมยกยอด', status: 'Approved' },
+      { id: 'TX-SEED-0004', date: todayStr, type: 'INCOME_OTHER', mid: 'MEM-2026-0001', mname: 'วีรวัฒน์ สุขสม', period: curMonth, amt: 1500, dir: 'IN', ref: 'SEED-REF-004', desc: 'เงินสนับสนุนเพิ่มเติมจากอาจารย์ที่ปรึกษา', status: 'Approved' },
+      { id: 'TX-SEED-0005', date: todayStr, type: 'EXPENSE', mid: 'MEM-2026-0001', mname: 'วีรวัฒน์ สุขสม', period: curMonth, amt: 1200, dir: 'OUT', ref: 'SEED-REF-005', desc: 'กระเช้าเยี่ยมไข้สมาชิก', status: 'Approved' }
+    ];
+    seedTx.forEach(function (t) {
+      appendObject_(SHEETS.TRANSACTIONS, {
+        tx_id: t.id, tx_date: t.date, tx_type: t.type, member_id: t.mid, member_name: t.mname,
+        loan_id: '', period_month: t.period, amount: t.amt, flow_direction: t.dir,
+        payment_method: 'TRANSFER', slip_ref_no: t.ref, slip_url: '', bank_account_info: 'KTB',
+        ocr_raw_text: '', description: t.desc, status: t.status,
+        verified_by: 'MEM-2026-0001', verified_at: now, created_at: now
+      });
+    });
+
+    // Seed การแจ้งเตือนเริ่มต้น
+    createNotification_({
+      title: 'ยินดีต้อนรับสู่ระบบกองทุนรุ่น',
+      message: 'ติดตั้งฐานข้อมูลสำเร็จแล้ว มีสมาชิกใหม่ "ณัฐธิดา แสงทอง" รอการอนุมัติจากผู้ดูแลระบบ',
+      category: 'REGISTER',
+      severity: 'ALERT',
+      target_role: 'Admin',
+      related_id: 'MEM-2026-0004'
+    });
+
+    writeAuditLog_({
+      actor_id: 'SYSTEM', actor_name: 'Setup Script', actor_role: 'SYSTEM',
+      action: 'CREATE', module: 'Settings', target_id: 'DATABASE',
+      oldVal: null, newVal: { sheets: Object.keys(SCHEMA) },
+      summary: 'ติดตั้งฐานข้อมูลเริ่มต้นและข้อมูลตัวอย่างสำเร็จ'
+    });
+  }
+
+  Logger.log('✅ setupDatabase() เสร็จสมบูรณ์! Folder ID: ' + folders.rootId);
+  return { ok: true, folderId: folders.rootId };
+}
+
+// ============================================================================
+// 3. การยืนยันตัวตน (Auth, OTP, RBAC & Tokens)
+// ============================================================================
+
+function handleRegister_(p) {
+  const email = String(p.email || '').trim().toLowerCase();
+  const fullName = String(p.full_name || '').trim();
+  const idCardRaw = String(p.id_card || '').replace(/\D/g, '');
+  const password = String(p.password || '');
+
+  if (!email || email.indexOf('@') === -1) throw appError_('กรุณากรอกอีเมลให้ถูกต้อง', 'INVALID_EMAIL');
+  if (!fullName) throw appError_('กรุณากรอกชื่อ-นามสกุล', 'INVALID_NAME');
+  if (idCardRaw.length !== 13 || !isValidThaiId_(idCardRaw)) {
+    throw appError_('เลขบัตรประชาชนไม่ถูกต้อง (ต้องครบ 13 หลักและผ่านการตรวจสอบ Checksum)', 'INVALID_ID_CARD');
+  }
+  if (password.length < 6) throw appError_('รหัสผ่านต้องมีอย่างน้อย 6 ตัวอักษร', 'WEAK_PASSWORD');
+  if (!p.pdpa_consent) throw appError_('กรุณายอมรับข้อตกลง PDPA ก่อนสมัครสมาชิก', 'PDPA_REQUIRED');
+
+  const members = getAllRows_(SHEETS.MEMBERS);
+  const idHash = sha256Hex_(idCardRaw);
+
+  if (members.some(function (m) { return String(m.email).toLowerCase() === email; })) {
+    throw appError_('อีเมลนี้ถูกลงทะเบียนในระบบแล้ว', 'DUPLICATE_EMAIL');
+  }
+  if (members.some(function (m) { return String(m.id_card_hash) === idHash; })) {
+    throw appError_('เลขบัตรประชาชนนี้มีบัญชีอยู่แล้วในระบบ', 'DUPLICATE_ID');
+  }
+
+  const memberId = generateSeqId_('MEM', SHEETS.MEMBERS);
+  const salt = randomHex_(16);
+  const now = nowIso_();
+
+  const newMember = {
+    member_id: memberId,
+    prefix: sanitize_(p.prefix || ''),
+    full_name: sanitize_(fullName),
+    nickname: sanitize_(p.nickname || ''),
+    id_card_hash: idHash,
+    id_card_masked: maskIdCard_(idCardRaw),
+    birth_date: sanitize_(p.birth_date || ''),
+    address: sanitize_(p.address || ''),
+    workplace: sanitize_(p.workplace || ''),
+    occupation: sanitize_(p.occupation || ''),
+    phone: sanitize_(p.phone || ''),
+    email: email,
+    line_id: sanitize_(p.line_id || ''),
+    emergency_contact: sanitize_(p.emergency_contact || ''),
+    beneficiary: sanitize_(p.beneficiary || ''),
+    photo_url: sanitize_(p.photo_url || '') || ('https://placehold.co/160x160/005BAA/FFFFFF?text=' + encodeURIComponent(p.nickname || 'NEW')),
+    password_hash: hashPassword_(password, salt),
+    salt: salt,
+    role: 'Member',
+    status: 'Pending_OTP',
+    total_contribution: 0,
+    created_at: now,
+    updated_at: now,
+    last_login_at: '',
+    pdpa_consent: 'TRUE'
+  };
+
+  appendObject_(SHEETS.MEMBERS, newMember);
+  issueAndSendOtp_(email, memberId, 'REGISTER', fullName);
+
+  writeAuditLog_({
+    actor_id: memberId, actor_name: fullName, actor_role: 'Member',
+    action: 'CREATE', module: 'Members', target_id: memberId,
+    oldVal: null, newVal: { email: email, full_name: fullName, status: 'Pending_OTP' },
+    summary: 'สมัครสมาชิกใหม่ (รอยืนยัน OTP): ' + fullName
+  });
+
+  return {
+    memberId: memberId,
+    email: email,
+    status: 'Pending_OTP',
+    message: 'ส่งรหัส OTP 6 หลักไปยังอีเมลของคุณเรียบร้อยแล้ว กรุณาตรวจสอบกล่องข้อความ (หรือสแปม)'
+  };
+}
+
+function issueAndSendOtp_(email, memberId, purpose, fullName) {
+  const otpCode = String(Math.floor(100000 + Math.random() * 900000));
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const otpId = generateSeqId_('OTP', SHEETS.OTP_REQUESTS);
+
+  appendObject_(SHEETS.OTP_REQUESTS, {
+    otp_id: otpId,
+    email: email,
+    purpose: purpose,
+    otp_hash: sha256Hex_(otpCode + ':' + email),
+    member_id: memberId,
+    expires_at: expiresAt,
+    used: 'FALSE',
+    attempts: 0,
+    created_at: nowIso_()
+  });
+
+  const settings = getSettingsMap_();
+  const fundName = settings.fund_name || 'ระบบกองทุนรุ่น';
+  const subject = '[' + fundName + '] รหัส OTP ยืนยันตัวตน: ' + otpCode;
+  const htmlBody =
+    '<div style="font-family:sans-serif;max-width:520px;margin:auto;padding:24px;border:1px solid #e2e8f0;border-radius:16px;">' +
+    '<h2 style="color:#005BAA;margin-top:0;">' + escapeHtml_(fundName) + '</h2>' +
+    '<p>เรียนคุณ ' + escapeHtml_(fullName || email) + '</p>' +
+    '<p>รหัส OTP 6 หลักสำหรับยืนยันตัวตนของคุณคือ:</p>' +
+    '<div style="font-size:32px;font-weight:bold;letter-spacing:8px;text-align:center;background:#e0f2fe;color:#005BAA;padding:16px;border-radius:12px;margin:16px 0;">' + otpCode + '</div>' +
+    '<p style="color:#64748b;font-size:13px;">รหัสนี้จะหมดอายุภายใน 10 นาที กรุณาอย่าเปิดเผยรหัสนี้แก่ผู้อื่น</p>' +
+    '</div>';
+
+  MailApp.sendEmail({
+    to: email,
+    subject: subject,
+    htmlBody: htmlBody,
+    name: fundName
+  });
+}
+
+function handleResendOtp_(p) {
+  const email = String(p.email || '').trim().toLowerCase();
+  const member = findMemberByEmail_(email);
+  if (!member) throw appError_('ไม่พบอีเมลนี้ในระบบ', 'NOT_FOUND');
+  if (member.status !== 'Pending_OTP') {
+    throw appError_('บัญชีนี้ยืนยัน OTP เรียบร้อยแล้ว สถานะปัจจุบัน: ' + member.status, 'ALREADY_VERIFIED');
+  }
+  issueAndSendOtp_(email, member.member_id, 'REGISTER', member.full_name);
+  return { message: 'ส่งรหัส OTP ใหม่ไปยังอีเมล ' + email + ' เรียบร้อยแล้ว' };
+}
+
+function handleVerifyOtp_(p) {
+  const email = String(p.email || '').trim().toLowerCase();
+  const otpCode = String(p.otp || '').replace(/\D/g, '');
+  if (!email || otpCode.length !== 6) throw appError_('กรุณากรอกรหัส OTP ให้ครบ 6 หลัก', 'INVALID_OTP');
+
+  const otps = getAllRows_(SHEETS.OTP_REQUESTS);
+  // หา OTP ล่าสุดที่ยังไม่ถูกใช้
+  let matchedIdx = -1;
+  for (let i = otps.length - 1; i >= 0; i--) {
+    if (String(otps[i].email).toLowerCase() === email && String(otps[i].used) !== 'TRUE') {
+      matchedIdx = i;
+      break;
+    }
+  }
+  if (matchedIdx === -1) throw appError_('ไม่พบรหัส OTP ที่ใช้งานได้ กรุณากดขอรหัสใหม่', 'OTP_NOT_FOUND');
+
+  const otpRow = otps[matchedIdx];
+  if (new Date(otpRow.expires_at).getTime() < Date.now()) {
+    throw appError_('รหัส OTP หมดอายุแล้ว กรุณากดขอรหัสใหม่', 'OTP_EXPIRED');
+  }
+  const attempts = Number(otpRow.attempts || 0) + 1;
+  if (attempts > 5) {
+    throw appError_('กรอกรหัสผิดเกินจำนวนครั้งที่กำหนด กรุณาขอรหัส OTP ใหม่', 'OTP_LOCKED');
+  }
+
+  const expectedHash = sha256Hex_(otpCode + ':' + email);
+  if (otpRow.otp_hash !== expectedHash) {
+    updateRowByKey_(SHEETS.OTP_REQUESTS, 'otp_id', otpRow.otp_id, { attempts: attempts });
+    throw appError_('รหัส OTP ไม่ถูกต้อง (เหลือโอกาส ' + Math.max(0, 5 - attempts) + ' ครั้ง)', 'OTP_MISMATCH');
+  }
+
+  // ยืนยันสำเร็จ -> ทำเครื่องหมาย OTP ใช้แล้ว + เปลี่ยนสถานะสมาชิกเป็น Pending (รอ Admin อนุมัติ)
+  updateRowByKey_(SHEETS.OTP_REQUESTS, 'otp_id', otpRow.otp_id, { used: 'TRUE', attempts: attempts });
+  const member = findMemberById_(otpRow.member_id);
+  if (member && member.status === 'Pending_OTP') {
+    updateRowByKey_(SHEETS.MEMBERS, 'member_id', member.member_id, {
+      status: 'Pending',
+      updated_at: nowIso_()
+    });
+  }
+
+  createNotification_({
+    title: 'สมาชิกใหม่ยืนยัน OTP แล้ว รออนุมัติ',
+    message: 'คุณ ' + (member ? member.full_name : email) + ' ยืนยันตัวตนผ่านอีเมลแล้ว กรุณาตรวจสอบและอนุมัติสิทธิ์เข้าใช้งาน',
+    category: 'REGISTER',
+    severity: 'ALERT',
+    target_role: 'Admin',
+    related_id: otpRow.member_id
+  });
+
+  sendWebhooks_('👤 *สมาชิกใหม่รอยืนยันสิทธิ์*\nชื่อ: ' + (member ? member.full_name : '-') + '\nอีเมล: ' + email + '\nสถานะ: ยืนยัน OTP แล้ว รอ Admin อนุมัติ');
+
+  writeAuditLog_({
+    actor_id: otpRow.member_id, actor_name: member ? member.full_name : email, actor_role: 'Member',
+    action: 'OTP_VERIFY', module: 'Auth', target_id: otpRow.member_id,
+    oldVal: { status: 'Pending_OTP' }, newVal: { status: 'Pending' },
+    summary: 'ยืนยัน OTP สำเร็จ เปลี่ยนสถานะเป็นรออนุมัติ'
+  });
+
+  return { status: 'Pending', message: 'ยืนยัน OTP สำเร็จ! กรุณารอผู้ดูแลระบบ (Admin) อนุมัติการใช้งาน' };
+}
+
+function handleLogin_(p) {
+  const email = String(p.email || '').trim().toLowerCase();
+  const password = String(p.password || '');
+  if (!email || !password) throw appError_('กรุณากรอกอีเมลและรหัสผ่าน', 'MISSING_CREDENTIALS');
+
+  const member = findMemberByEmail_(email);
+  if (!member) throw appError_('อีเมลหรือรหัสผ่านไม่ถูกต้อง', 'INVALID_LOGIN');
+
+  const hashCheck = hashPassword_(password, member.salt);
+  if (hashCheck !== member.password_hash) {
+    throw appError_('อีเมลหรือรหัสผ่านไม่ถูกต้อง', 'INVALID_LOGIN');
+  }
+
+  if (member.status === 'Pending_OTP') {
+    throw appError_('กรุณายืนยันรหัส OTP 6 หลักที่ส่งไปยังอีเมลก่อนเข้าสู่ระบบ', 'PENDING_OTP');
+  }
+  if (member.status === 'Pending') {
+    throw appError_('บัญชีของคุณอยู่ระหว่างรอ Admin อนุมัติการใช้งาน', 'PENDING_APPROVAL');
+  }
+  if (member.status !== 'Active') {
+    throw appError_('บัญชีนี้ถูกระงับหรือไม่ได้รับอนุญาตให้ใช้งาน (' + member.status + ')', 'ACCOUNT_INACTIVE');
+  }
+
+  const now = nowIso_();
+  updateRowByKey_(SHEETS.MEMBERS, 'member_id', member.member_id, { last_login_at: now });
+  const token = issueToken_(member);
+
+  writeAuditLog_({
+    actor_id: member.member_id, actor_name: member.full_name, actor_role: member.role,
+    action: 'LOGIN', module: 'Auth', target_id: member.member_id,
+    oldVal: null, newVal: { at: now },
+    summary: 'เข้าสู่ระบบสำเร็จ'
+  });
+
+  return { token: token, user: sanitizeMember_(member, true) };
+}
+
+function handleDemoLogin_(p) {
+  const settings = getSettingsMap_();
+  if (String(settings.demo_mode_enabled).toUpperCase() !== 'TRUE') {
+    throw appError_('ผู้ดูแลระบบปิดโหมดจำลอง (Demo Mode) แล้ว', 'DEMO_DISABLED');
+  }
+  const role = String(p.role || 'Member');
+  const members = getAllRows_(SHEETS.MEMBERS);
+  const target = members.find(function (m) {
+    return m.role === role && m.status === 'Active';
+  });
+  if (!target) throw appError_('ไม่พบบัญชีตัวอย่างสำหรับสิทธิ์ ' + role, 'DEMO_USER_MISSING');
+
+  const now = nowIso_();
+  updateRowByKey_(SHEETS.MEMBERS, 'member_id', target.member_id, { last_login_at: now });
+  return { token: issueToken_(target), user: sanitizeMember_(target, true) };
+}
+
+function issueToken_(member) {
+  const secret = PropertiesService.getScriptProperties().getProperty('TOKEN_SECRET') || 'alumni-default-secret';
+  const payload = {
+    sub: member.member_id,
+    role: member.role,
+    exp: Date.now() + 7 * 24 * 60 * 60 * 1000
+  };
+  const encoded = Utilities.base64EncodeWebSafe(JSON.stringify(payload));
+  const sig = Utilities.base64EncodeWebSafe(
+    Utilities.computeHmacSha256Signature(encoded, secret)
+  );
+  return encoded + '.' + sig;
+}
+
+function tryAuth_(token) {
+  if (!token || token.indexOf('.') === -1) return null;
+  try {
+    return requireAuth_(token);
+  } catch (_) {
+    return null;
+  }
+}
+
+function requireAuth_(token) {
+  if (!token || token.indexOf('.') === -1) throw appError_('กรุณาเข้าสู่ระบบใหม่อีกครั้ง', 'UNAUTHORIZED');
+  const parts = token.split('.');
+  const secret = PropertiesService.getScriptProperties().getProperty('TOKEN_SECRET') || 'alumni-default-secret';
+  const expectedSig = Utilities.base64EncodeWebSafe(
+    Utilities.computeHmacSha256Signature(parts[0], secret)
+  );
+  if (parts[1] !== expectedSig) throw appError_('เซสชันไม่ถูกต้อง กรุณาเข้าสู่ระบบใหม่', 'INVALID_TOKEN');
+
+  const decoded = JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(parts[0])).getDataAsString());
+  if (!decoded.exp || decoded.exp < Date.now()) {
+    throw appError_('เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่', 'TOKEN_EXPIRED');
+  }
+  const member = findMemberById_(decoded.sub);
+  if (!member || member.status !== 'Active') {
+    throw appError_('ไม่พบสิทธิ์ผู้ใช้งานหรือบัญชีถูกระงับ', 'UNAUTHORIZED');
+  }
+  return member;
+}
+
+function requireRole_(token, roles) {
+  const user = requireAuth_(token);
+  if (roles.indexOf(user.role) === -1) {
+    throw appError_('คุณไม่มีสิทธิ์ดำเนินการนี้ (ต้องการสิทธิ์: ' + roles.join(', ') + ')', 'FORBIDDEN');
+  }
+  return user;
+}
+
+// ============================================================================
+// 4. Public Bootstrap, Dashboard & รายงานสาธารณะ
+// ============================================================================
+
+function handleGetPublicBootstrap_() {
+  const settings = getPublicSettings_();
+  const members = getAllRows_(SHEETS.MEMBERS);
+  const txs = getAllRows_(SHEETS.TRANSACTIONS);
+  const loans = getAllRows_(SHEETS.LOANS);
+  const kpis = computeKpis_(members, txs, loans, settings);
+
+  return {
+    settings: settings,
+    stats: {
+      netBalance: kpis.netBalance,
+      activeMembers: kpis.activeMembers,
+      outstandingLoans: kpis.outstandingLoans
+    },
+    demoEnabled: String(settings.demo_mode_enabled).toUpperCase() === 'TRUE'
+  };
+}
+
+function handleGetDashboardData_(user) {
+  const settings = (user.role === 'Admin') ? getMaskedAdminSettings_() : getPublicSettings_();
+  const members = getAllRows_(SHEETS.MEMBERS);
+  const txs = getAllRows_(SHEETS.TRANSACTIONS);
+  const loans = getAllRows_(SHEETS.LOANS);
+  const notifications = getAllRows_(SHEETS.NOTIFICATIONS);
+  const kpis = computeKpis_(members, txs, loans, settings);
+
+  const curMonth = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM');
+  const paidMemberIds = {};
+  txs.forEach(function (t) {
+    if (t.tx_type === 'CONTRIBUTION' && t.status === 'Approved' && String(t.period_month) === curMonth) {
+      paidMemberIds[t.member_id] = true;
+    }
+  });
+
+  // กราฟรายรับ-รายจ่าย 6 เดือนล่าสุด
+  const chartSeries = buildMonthlyChart_(txs, 6);
+
+  // สมาชิกทำเนียบ (Admin เห็นข้อมูลมากขึ้น แต่ไม่ส่ง password_hash / salt)
+  const directoryMembers = members.map(function (m) {
+    const safe = sanitizeMember_(m, user.role === 'Admin' || m.member_id === user.member_id);
+    safe.paidCurrentMonth = !!paidMemberIds[m.member_id];
+    return safe;
+  });
+
+  // รายการธุรกรรมล่าสุด 5 รายการ และล่าสุดทั้งหมดสำหรับบัญชี
+  const sortedTx = txs.slice().sort(function (a, b) {
+    return String(b.created_at).localeCompare(String(a.created_at));
+  });
+  const recentUsers = members.slice().sort(function (a, b) {
+    return String(b.last_login_at || b.created_at).localeCompare(String(a.last_login_at || a.created_at));
+  }).slice(0, 5).map(function (m) { return sanitizeMember_(m, false); });
+
+  // การแจ้งเตือนที่เกี่ยวข้องกับผู้ใช้คนนี้
+  const relevantNotifs = notifications.filter(function (n) {
+    if (n.target_member_id && n.target_member_id !== user.member_id) return false;
+    if (n.target_role === 'ALL' || n.target_role === user.role || user.role === 'Admin') return true;
+    return false;
+  }).sort(function (a, b) {
+    return String(b.created_at).localeCompare(String(a.created_at));
+  }).map(function (n) {
+    let readArr = [];
+    try { readArr = JSON.parse(n.read_by_json || '[]'); } catch (_) {}
+    return {
+      notif_id: n.notif_id,
+      title: n.title,
+      message: n.message,
+      category: n.category,
+      severity: n.severity,
+      related_id: n.related_id,
+      created_at: n.created_at,
+      isRead: readArr.indexOf(user.member_id) !== -1
+    };
+  });
+
+  const unreadCount = relevantNotifs.filter(function (n) { return !n.isRead; }).length;
+  const userPaidCurrent = !!paidMemberIds[user.member_id];
+
+  // รายการกู้ยืม
+  const safeLoans = loans.slice().sort(function (a, b) {
+    return String(b.requested_at).localeCompare(String(a.requested_at));
+  }).map(function (l) {
+    let sched = [];
+    try { sched = JSON.parse(l.schedule_json || '[]'); } catch (_) {}
+    return Object.assign({}, l, { schedule: sched });
+  });
+
+  return {
+    user: sanitizeMember_(user, true),
+    kpis: kpis,
+    currentPeriod: curMonth,
+    userPaidCurrent: userPaidCurrent,
+    chartSeries: chartSeries,
+    members: directoryMembers,
+    transactions: sortedTx,
+    recentTransactions: sortedTx.slice(0, 5),
+    recentMembers: recentUsers,
+    pendingSlips: sortedTx.filter(function (t) { return t.status === 'Pending'; }),
+    loans: safeLoans,
+    notifications: relevantNotifs.slice(0, 40),
+    unreadCount: unreadCount,
+    settings: settings
+  };
+}
+
+function handleGetPublicReport_(p) {
+  const filter = String(p.filter || 'monthly'); // daily | weekly | monthly | yearly
+  const anchorStr = String(p.anchorDate || Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd'));
+  const anchor = new Date(anchorStr + 'T00:00:00+07:00');
+  const start = new Date(anchor);
+  const end = new Date(anchor);
+  let periodLabel = '';
+
+  if (filter === 'daily') {
+    periodLabel = 'รายงานประจำวันที่ ' + anchorStr;
+  } else if (filter === 'weekly') {
+    const day = anchor.getDay();
+    const diff = day === 0 ? 6 : day - 1;
+    start.setDate(anchor.getDate() - diff);
+    end.setDate(start.getDate() + 6);
+    periodLabel = 'รายงานประจำสัปดาห์ ' + formatDate_(start) + ' ถึง ' + formatDate_(end);
+  } else if (filter === 'yearly') {
+    start.setMonth(0, 1);
+    end.setMonth(11, 31);
+    periodLabel = 'รายงานประจำปี พ.ศ. ' + (anchor.getFullYear() + 543);
+  } else {
+    start.setDate(1);
+    end.setMonth(anchor.getMonth() + 1, 0);
+    periodLabel = 'รายงานประจำเดือน ' + formatThaiMonth_(anchor);
+  }
+
+  const startStr = formatDate_(start);
+  const endStr = formatDate_(end);
+
+  const txs = getAllRows_(SHEETS.TRANSACTIONS).filter(function (t) {
+    return t.status === 'Approved' && String(t.tx_date) >= startStr && String(t.tx_date) <= endStr;
+  }).sort(function (a, b) {
+    return String(a.tx_date).localeCompare(String(b.tx_date));
+  });
+
+  let totalIn = 0;
+  let totalOut = 0;
+  txs.forEach(function (t) {
+    const amt = Number(t.amount || 0);
+    if (t.flow_direction === 'IN') totalIn += amt;
+    else totalOut += amt;
+  });
+
+  // คำนวณยอดคงเหลือสะสมรวมทั้งหมด ณ ปัจจุบัน
+  const allApproved = getAllRows_(SHEETS.TRANSACTIONS).filter(function (t) { return t.status === 'Approved'; });
+  let cumulativeBalance = 0;
+  allApproved.forEach(function (t) {
+    const amt = Number(t.amount || 0);
+    cumulativeBalance += (t.flow_direction === 'IN' ? amt : -amt);
+  });
+
+  return {
+    filter: filter,
+    anchorDate: anchorStr,
+    periodLabel: periodLabel,
+    generatedAt: nowIso_(),
+    summary: {
+      totalIn: round2_(totalIn),
+      totalOut: round2_(totalOut),
+      periodNet: round2_(totalIn - totalOut),
+      cumulativeBalance: round2_(cumulativeBalance),
+      count: txs.length
+    },
+    transactions: txs.map(function (t) {
+      return {
+        tx_id: t.tx_id,
+        tx_date: t.tx_date,
+        tx_type: t.tx_type,
+        member_name: t.member_name,
+        description: t.description,
+        amount: Number(t.amount || 0),
+        flow_direction: t.flow_direction
+      };
+    }),
+    settings: getPublicSettings_()
+  };
+}
+
+// ============================================================================
+// 5. การจัดการสมาชิก โปรไฟล์ และรหัสผ่าน
+// ============================================================================
+
+function handleUpdateProfile_(user, p) {
+  const allowed = [
+    'prefix', 'full_name', 'nickname', 'birth_date', 'address', 'workplace',
+    'occupation', 'phone', 'line_id', 'emergency_contact', 'beneficiary', 'photo_url'
+  ];
+  const updates = { updated_at: nowIso_() };
+  const oldSnap = {};
+  allowed.forEach(function (k) {
+    if (p[k] !== undefined) {
+      oldSnap[k] = user[k];
+      updates[k] = sanitize_(p[k]);
+    }
+  });
+
+  updateRowByKey_(SHEETS.MEMBERS, 'member_id', user.member_id, updates);
+
+  writeAuditLog_({
+    actor_id: user.member_id, actor_name: user.full_name, actor_role: user.role,
+    action: 'UPDATE', module: 'Members', target_id: user.member_id,
+    oldVal: oldSnap, newVal: updates,
+    summary: 'แก้ไขข้อมูลส่วนตัว'
+  });
+
+  return { user: sanitizeMember_(findMemberById_(user.member_id), true) };
+}
+
+function handleChangePassword_(user, p) {
+  const oldPass = String(p.oldPassword || '');
+  const newPass = String(p.newPassword || '');
+  if (newPass.length < 6) throw appError_('รหัสผ่านใหม่ต้องมีอย่างน้อย 6 ตัวอักษร', 'WEAK_PASSWORD');
+
+  if (hashPassword_(oldPass, user.salt) !== user.password_hash) {
+    throw appError_('รหัสผ่านปัจจุบันไม่ถูกต้อง', 'WRONG_PASSWORD');
+  }
+
+  const newSalt = randomHex_(16);
+  updateRowByKey_(SHEETS.MEMBERS, 'member_id', user.member_id, {
+    salt: newSalt,
+    password_hash: hashPassword_(newPass, newSalt),
+    updated_at: nowIso_()
+  });
+
+  writeAuditLog_({
+    actor_id: user.member_id, actor_name: user.full_name, actor_role: user.role,
+    action: 'UPDATE', module: 'Auth', target_id: user.member_id,
+    oldVal: { password: '***' }, newVal: { password: '***' },
+    summary: 'เปลี่ยนรหัสผ่านสำเร็จ'
+  });
+
+  return { ok: true, message: 'เปลี่ยนรหัสผ่านเรียบร้อยแล้ว' };
+}
+
+function handleReviewMember_(admin, p, newStatus) {
+  const targetId = String(p.member_id || '');
+  const member = findMemberById_(targetId);
+  if (!member) throw appError_('ไม่พบข้อมูลสมาชิก', 'NOT_FOUND');
+
+  const oldStatus = member.status;
+  updateRowByKey_(SHEETS.MEMBERS, 'member_id', targetId, {
+    status: newStatus,
+    updated_at: nowIso_()
+  });
+
+  // ส่งอีเมลแจ้งผล
+  try {
+    const settings = getSettingsMap_();
+    MailApp.sendEmail({
+      to: member.email,
+      subject: '[' + (settings.fund_name || 'กองทุนรุ่น') + '] ผลการพิจารณาสมัครสมาชิก',
+      body: newStatus === 'Active'
+        ? 'ยินดีด้วย! บัญชีของคุณได้รับการอนุมัติแล้ว สามารถเข้าสู่ระบบใช้งานได้ทันที'
+        : 'ขออภัย บัญชีของคุณไม่ผ่านการอนุมัติในขณะนี้ กรุณาติดต่อผู้ดูแลระบบ'
+    });
+  } catch (_) {}
+
+  createNotification_({
+    title: newStatus === 'Active' ? 'อนุมัติสมาชิกใหม่แล้ว' : 'ปฏิเสธคำขอสมัครสมาชิก',
+    message: 'Admin ' + admin.full_name + ' เปลี่ยนสถานะของคุณ ' + member.full_name + ' เป็น ' + newStatus,
+    category: 'APPROVAL',
+    severity: newStatus === 'Active' ? 'SUCCESS' : 'WARNING',
+    target_role: 'Admin',
+    related_id: targetId
+  });
+
+  sendWebhooks_((newStatus === 'Active' ? '✅ *อนุมัติสมาชิก*' : '❌ *ปฏิเสธสมาชิก*') + '\nชื่อ: ' + member.full_name + '\nโดย: ' + admin.full_name);
+
+  writeAuditLog_({
+    actor_id: admin.member_id, actor_name: admin.full_name, actor_role: admin.role,
+    action: newStatus === 'Active' ? 'APPROVE' : 'REJECT',
+    module: 'Members', target_id: targetId,
+    oldVal: { status: oldStatus }, newVal: { status: newStatus },
+    summary: (newStatus === 'Active' ? 'อนุมัติสมาชิก ' : 'ปฏิเสธสมาชิก ') + member.full_name
+  });
+
+  return { member: sanitizeMember_(findMemberById_(targetId), true) };
+}
+
+function handleUpdateMemberRole_(admin, p) {
+  const targetId = String(p.member_id || '');
+  const newRole = String(p.role || '');
+  if (['Admin', 'Auditor', 'Member'].indexOf(newRole) === -1) {
+    throw appError_('สิทธิ์ที่เลือกไม่ถูกต้อง', 'INVALID_ROLE');
+  }
+  const member = findMemberById_(targetId);
+  if (!member) throw appError_('ไม่พบข้อมูลสมาชิก', 'NOT_FOUND');
+
+  const oldRole = member.role;
+  updateRowByKey_(SHEETS.MEMBERS, 'member_id', targetId, { role: newRole, updated_at: nowIso_() });
+
+  writeAuditLog_({
+    actor_id: admin.member_id, actor_name: admin.full_name, actor_role: admin.role,
+    action: 'UPDATE', module: 'Members', target_id: targetId,
+    oldVal: { role: oldRole }, newVal: { role: newRole },
+    summary: 'ปรับสิทธิ์ของ ' + member.full_name + ' เป็น ' + newRole
+  });
+
+  return { member: sanitizeMember_(findMemberById_(targetId), true) };
+}
+
+// ============================================================================
+// 6. ส่งเงินสะสม สแกนสลิป และธุรกรรมรับ-จ่าย
+// ============================================================================
+
+function handleSubmitContribution_(user, p) {
+  const amount = Number(p.amount || 0);
+  if (isNaN(amount) || amount <= 0) throw appError_('จำนวนเงินต้องมากกว่า 0 บาท', 'INVALID_AMOUNT');
+
+  const slipRef = sanitize_(p.slip_ref_no || '').trim();
+  const txs = getAllRows_(SHEETS.TRANSACTIONS);
+  if (slipRef) {
+    const dup = txs.find(function (t) {
+      return String(t.slip_ref_no).toUpperCase() === slipRef.toUpperCase() && t.status !== 'Rejected';
+    });
+    if (dup) {
+      throw appError_('พบสลิปซ้ำ! รหัสอ้างอิง "' + slipRef + '" เคยถูกบันทึกในรายการ ' + dup.tx_id + ' แล้ว', 'DUPLICATE_SLIP');
+    }
+  }
+
+  // เรียก Slip Check API ภายนอกหากตั้งค่าไว้
+  let slipVerifyNote = '';
+  const settings = getSettingsMap_();
+  if (settings.slip_api_url && settings.slip_api_key && p.slip_url) {
+    try {
+      const apiRes = UrlFetchApp.fetch(settings.slip_api_url, {
+        method: 'post',
+        contentType: 'application/json',
+        headers: { 'x-authorization': settings.slip_api_key },
+        payload: JSON.stringify({ url: p.slip_url, ref: slipRef, amount: amount }),
+        muteHttpExceptions: true
+      });
+      slipVerifyNote = 'SlipAPI:' + apiRes.getResponseCode();
+    } catch (e) {
+      slipVerifyNote = 'SlipAPI Error';
+    }
+  }
+
+  const txId = generateSeqId_('TX', SHEETS.TRANSACTIONS);
+  const now = nowIso_();
+  const curDate = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd');
+  const curMonth = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM');
+
+  const tx = {
+    tx_id: txId,
+    tx_date: sanitize_(p.tx_date || curDate),
+    tx_type: 'CONTRIBUTION',
+    member_id: user.member_id,
+    member_name: user.full_name,
+    loan_id: '',
+    period_month: sanitize_(p.period_month || curMonth),
+    amount: round2_(amount),
+    flow_direction: 'IN',
+    payment_method: sanitize_(p.payment_method || 'TRANSFER'),
+    slip_ref_no: slipRef,
+    slip_url: sanitize_(p.slip_url || ''),
+    bank_account_info: sanitize_(p.bank_account_info || ''),
+    ocr_raw_text: sanitize_(p.ocr_raw_text || '').substring(0, 1000) + (slipVerifyNote ? ' [' + slipVerifyNote + ']' : ''),
+    description: sanitize_(p.description || ('เงินสะสมประจำเดือน ' + (p.period_month || curMonth))),
+    status: 'Pending',
+    verified_by: '',
+    verified_at: '',
+    created_at: now
+  };
+
+  appendObject_(SHEETS.TRANSACTIONS, tx);
+
+  createNotification_({
+    title: 'มีรายการส่งเงินสะสมรอตรวจสอบ',
+    message: user.full_name + ' ส่งสลิปจำนวน ' + amount.toLocaleString() + ' บาท (' + tx.period_month + ')',
+    category: 'SLIP',
+    severity: 'ALERT',
+    target_role: 'Admin',
+    related_id: txId
+  });
+
+  sendWebhooks_('💸 *แจ้งส่งเงินสะสมใหม่*\nสมาชิก: ' + user.full_name + '\nยอดเงิน: ' + amount.toLocaleString() + ' บาท\nงวด: ' + tx.period_month + '\nรหัสอ้างอิง: ' + (slipRef || '-'));
+
+  writeAuditLog_({
+    actor_id: user.member_id, actor_name: user.full_name, actor_role: user.role,
+    action: 'CREATE', module: 'Transactions', target_id: txId,
+    oldVal: null, newVal: { amount: amount, period_month: tx.period_month, slip_ref_no: slipRef },
+    summary: 'ส่งสลิปเงินสะสม ' + amount.toLocaleString() + ' บาท'
+  });
+
+  return { transaction: tx };
+}
+
+function handleVerifyTransaction_(admin, p) {
+  const txId = String(p.tx_id || '');
+  const decision = String(p.decision || ''); // Approved | Rejected
+  if (['Approved', 'Rejected'].indexOf(decision) === -1) {
+    throw appError_('สถานะการตรวจสอบไม่ถูกต้อง', 'INVALID_DECISION');
+  }
+
+  const txs = getAllRows_(SHEETS.TRANSACTIONS);
+  const tx = txs.find(function (t) { return t.tx_id === txId; });
+  if (!tx) throw appError_('ไม่พบรายการธุรกรรม', 'NOT_FOUND');
+  if (tx.status !== 'Pending') throw appError_('รายการนี้ถูกตรวจสอบไปแล้ว (' + tx.status + ')', 'ALREADY_VERIFIED');
+
+  // ตรวจสอบกันสลิปซ้ำซ้อนอีกครั้งตอนกดอนุมัติ
+  if (decision === 'Approved' && tx.slip_ref_no) {
+    const dup = txs.find(function (other) {
+      return other.tx_id !== txId &&
+        String(other.slip_ref_no).toUpperCase() === String(tx.slip_ref_no).toUpperCase() &&
+        other.status === 'Approved';
+    });
+    if (dup) throw appError_('ห้ามอนุมัติสลิปซ้ำ! พบสลิปเดียวกันอนุมัติแล้วใน ' + dup.tx_id, 'DUPLICATE_SLIP');
+  }
+
+  const now = nowIso_();
+  updateRowByKey_(SHEETS.TRANSACTIONS, 'tx_id', txId, {
+    status: decision,
+    verified_by: admin.member_id + ' (' + admin.full_name + ')',
+    verified_at: now,
+    description: p.note ? (tx.description + ' | หมายเหตุ: ' + sanitize_(p.note)) : tx.description
+  });
+
+  // หากอนุมัติเงินสะสม -> อัปเดตยอดสะสมรวมของสมาชิก
+  if (decision === 'Approved' && tx.tx_type === 'CONTRIBUTION') {
+    const m = findMemberById_(tx.member_id);
+    if (m) {
+      const newTotal = round2_(Number(m.total_contribution || 0) + Number(tx.amount || 0));
+      updateRowByKey_(SHEETS.MEMBERS, 'member_id', m.member_id, {
+        total_contribution: newTotal,
+        updated_at: now
+      });
+    }
+  }
+
+  createNotification_({
+    title: decision === 'Approved' ? 'สลิปเงินสะสมได้รับการอนุมัติแล้ว' : 'สลิปเงินสะสมถูกปฏิเสธ',
+    message: 'รายการ ' + txId + ' จำนวน ' + Number(tx.amount).toLocaleString() + ' บาท ' + (decision === 'Approved' ? 'ผ่านการตรวจสอบเรียบร้อย' : 'ไม่ผ่านการตรวจสอบ'),
+    category: 'APPROVAL',
+    severity: decision === 'Approved' ? 'SUCCESS' : 'WARNING',
+    target_role: 'Member',
+    target_member_id: tx.member_id,
+    related_id: txId
+  });
+
+  sendWebhooks_((decision === 'Approved' ? '✅ *อนุมัติสลิปแล้ว*' : '❌ *ปฏิเสธสลิป*') + '\nรหัส: ' + txId + '\nสมาชิก: ' + tx.member_name + '\nยอดเงิน: ' + Number(tx.amount).toLocaleString() + ' บาท\nโดย: ' + admin.full_name);
+
+  writeAuditLog_({
+    actor_id: admin.member_id, actor_name: admin.full_name, actor_role: admin.role,
+    action: decision === 'Approved' ? 'APPROVE' : 'REJECT',
+    module: 'Transactions', target_id: txId,
+    oldVal: { status: 'Pending' }, newVal: { status: decision },
+    summary: (decision === 'Approved' ? 'อนุมัติสลิป ' : 'ปฏิเสธสลิป ') + tx.member_name + ' ' + Number(tx.amount).toLocaleString() + ' บาท'
+  });
+
+  return { transaction: getAllRows_(SHEETS.TRANSACTIONS).find(function (t) { return t.tx_id === txId; }) };
+}
+
+function handleRecordManualTransaction_(admin, p) {
+  const amount = Number(p.amount || 0);
+  if (isNaN(amount) || amount <= 0) throw appError_('จำนวนเงินต้องมากกว่า 0 บาท', 'INVALID_AMOUNT');
+  const direction = String(p.flow_direction || 'IN');
+  if (['IN', 'OUT'].indexOf(direction) === -1) throw appError_('ทิศทางเงินไม่ถูกต้อง', 'INVALID_DIR');
+
+  const txId = generateSeqId_('TX', SHEETS.TRANSACTIONS);
+  const now = nowIso_();
+  const curDate = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd');
+  const tx = {
+    tx_id: txId,
+    tx_date: sanitize_(p.tx_date || curDate),
+    tx_type: sanitize_(p.tx_type || (direction === 'IN' ? 'INCOME_OTHER' : 'EXPENSE')),
+    member_id: sanitize_(p.member_id || admin.member_id),
+    member_name: sanitize_(p.member_name || admin.full_name),
+    loan_id: '',
+    period_month: String(p.tx_date || curDate).substring(0, 7),
+    amount: round2_(amount),
+    flow_direction: direction,
+    payment_method: sanitize_(p.payment_method || 'TRANSFER'),
+    slip_ref_no: sanitize_(p.slip_ref_no || ''),
+    slip_url: sanitize_(p.slip_url || ''),
+    bank_account_info: '',
+    ocr_raw_text: '',
+    description: sanitize_(p.description || 'บันทึกรายการโดยผู้ดูแลระบบ'),
+    status: 'Approved',
+    verified_by: admin.member_id + ' (' + admin.full_name + ')',
+    verified_at: now,
+    created_at: now
+  };
+  appendObject_(SHEETS.TRANSACTIONS, tx);
+
+  if (tx.tx_type === 'CONTRIBUTION' && tx.member_id) {
+    const m = findMemberById_(tx.member_id);
+    if (m) {
+      updateRowByKey_(SHEETS.MEMBERS, 'member_id', m.member_id, {
+        total_contribution: round2_(Number(m.total_contribution || 0) + amount),
+        updated_at: now
+      });
+    }
+  }
+
+  writeAuditLog_({
+    actor_id: admin.member_id, actor_name: admin.full_name, actor_role: admin.role,
+    action: 'CREATE', module: 'Transactions', target_id: txId,
+    oldVal: null, newVal: { amount: amount, direction: direction, desc: tx.description },
+    summary: 'บันทึก' + (direction === 'IN' ? 'รายรับ' : 'รายจ่าย') + ' ' + amount.toLocaleString() + ' บาท'
+  });
+
+  return { transaction: tx };
+}
+
+// ============================================================================
+// 7. ระบบยืม-คืนเงินกองทุนและคำนวณดอกเบี้ย (Loan & Interest Engine)
+// ============================================================================
+
+function computeLoanSchedule_(principal, annualRate, termMonths, interestType) {
+  const P = round2_(Number(principal));
+  const r = Number(annualRate) / 100 / 12;
+  const n = Math.max(1, parseInt(termMonths, 10));
+  const schedule = [];
+  let balance = P;
+  let monthlyPayment = 0;
+
+  if (interestType === 'FLAT') {
+    const totalInterest = round2_(P * (Number(annualRate) / 100) * (n / 12));
+    const fixedPrincipal = round2_(P / n);
+    const fixedInterest = round2_(totalInterest / n);
+    monthlyPayment = round2_(fixedPrincipal + fixedInterest);
+    for (let i = 1; i <= n; i++) {
+      const pPart = (i === n) ? round2_(balance) : fixedPrincipal;
+      const iPart = fixedInterest;
+      balance = Math.max(0, round2_(balance - pPart));
+      schedule.push({
+        no: i,
+        payment: round2_(pPart + iPart),
+        principal: pPart,
+        interest: iPart,
+        balance: balance
+      });
+    }
+  } else {
+    // EFFECTIVE (ลดต้นลดดอก - Annuity)
+    if (r === 0) {
+      monthlyPayment = round2_(P / n);
+    } else {
+      monthlyPayment = round2_(P * (r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1));
+    }
+    for (let i = 1; i <= n; i++) {
+      const iPart = round2_(balance * r);
+      let pPart = round2_(monthlyPayment - iPart);
+      if (i === n || pPart > balance) pPart = round2_(balance);
+      balance = Math.max(0, round2_(balance - pPart));
+      schedule.push({
+        no: i,
+        payment: round2_(pPart + iPart),
+        principal: pPart,
+        interest: iPart,
+        balance: balance
+      });
+    }
+  }
+  return { monthlyPayment: monthlyPayment, schedule: schedule };
+}
+
+function handleRequestLoan_(user, p) {
+  const principal = Number(p.principal_amount || 0);
+  const term = parseInt(p.term_months || 0, 10);
+  const annualRate = Number(p.annual_interest_rate || 0);
+  const interestType = (p.interest_type === 'FLAT') ? 'FLAT' : 'EFFECTIVE';
+  const penaltyRate = Math.max(0, Number(p.late_penalty_rate || 0));
+
+  if (principal <= 0) throw appError_('วงเงินกู้ต้องมากกว่า 0 บาท', 'INVALID_AMOUNT');
+  if (term < 1 || term > 120) throw appError_('จำนวนงวดต้องอยู่ระหว่าง 1 - 120 เดือน', 'INVALID_TERM');
+  if (annualRate < 0 || annualRate > 50) throw appError_('อัตราดอกเบี้ยไม่ถูกต้อง (0 - 50%)', 'INVALID_RATE');
+
+  const calc = computeLoanSchedule_(principal, annualRate, term, interestType);
+  const loanId = generateSeqId_('LN', SHEETS.LOANS);
+  const now = nowIso_();
+  const nextDue = new Date();
+  nextDue.setMonth(nextDue.getMonth() + 1);
+
+  const loan = {
+    loan_id: loanId,
+    member_id: user.member_id,
+    member_name: user.full_name,
+    principal_amount: round2_(principal),
+    remaining_principal: round2_(principal),
+    interest_type: interestType,
+    annual_interest_rate: annualRate,
+    term_months: term,
+    monthly_payment: calc.monthlyPayment,
+    late_penalty_rate: penaltyRate,
+    total_interest_paid: 0,
+    total_principal_paid: 0,
+    paid_installments: 0,
+    purpose: sanitize_(p.purpose || ''),
+    guarantor_name: sanitize_(p.guarantor_name || ''),
+    schedule_json: JSON.stringify(calc.schedule),
+    status: 'Pending',
+    requested_at: now,
+    approved_by: '',
+    approved_at: '',
+    due_date_next: formatDate_(nextDue)
+  };
+  appendObject_(SHEETS.LOANS, loan);
+
+  createNotification_({
+    title: 'มีคำขอกู้เงินใหม่รอพิจารณา',
+    message: user.full_name + ' ขอกู้ ' + principal.toLocaleString() + ' บาท (' + term + ' งวด, ' + (interestType === 'FLAT' ? 'ดอกเบี้ยคงที่' : 'ลดต้นลดดอก') + ')',
+    category: 'LOAN',
+    severity: 'ALERT',
+    target_role: 'Admin',
+    related_id: loanId
+  });
+
+  sendWebhooks_('📝 *คำขอกู้เงินใหม่*\nผู้กู้: ' + user.full_name + '\nวงเงิน: ' + principal.toLocaleString() + ' บาท\nงวด: ' + term + ' เดือน\nอัตราดอกเบี้ย: ' + annualRate + '% (' + interestType + ')');
+
+  writeAuditLog_({
+    actor_id: user.member_id, actor_name: user.full_name, actor_role: user.role,
+    action: 'CREATE', module: 'Loans', target_id: loanId,
+    oldVal: null, newVal: { principal: principal, term: term, interestType: interestType },
+    summary: 'ยื่นคำขอกู้เงิน ' + principal.toLocaleString() + ' บาท'
+  });
+
+  return { loan: Object.assign({}, loan, { schedule: calc.schedule }) };
+}
+
+function handleReviewLoan_(admin, p) {
+  const loanId = String(p.loan_id || '');
+  const decision = String(p.decision || ''); // Active (Approve) | Rejected
+  if (['Active', 'Rejected'].indexOf(decision) === -1) {
+    throw appError_('ผลการพิจารณาไม่ถูกต้อง', 'INVALID_DECISION');
+  }
+  const loan = getAllRows_(SHEETS.LOANS).find(function (l) { return l.loan_id === loanId; });
+  if (!loan) throw appError_('ไม่พบสัญญากู้', 'NOT_FOUND');
+  if (loan.status !== 'Pending') throw appError_('สัญญานี้ถูกพิจารณาไปแล้ว', 'ALREADY_REVIEWED');
+
+  const now = nowIso_();
+  const nextDue = new Date();
+  nextDue.setMonth(nextDue.getMonth() + 1);
+
+  updateRowByKey_(SHEETS.LOANS, 'loan_id', loanId, {
+    status: decision,
+    approved_by: admin.member_id + ' (' + admin.full_name + ')',
+    approved_at: now,
+    due_date_next: formatDate_(nextDue)
+  });
+
+  // หากอนุมัติ ให้บันทึกธุรกรรมจ่ายเงินกู้อัตโนมัติ
+  if (decision === 'Active') {
+    appendObject_(SHEETS.TRANSACTIONS, {
+      tx_id: generateSeqId_('TX', SHEETS.TRANSACTIONS),
+      tx_date: formatDate_(new Date()),
+      tx_type: 'LOAN_DISBURSE',
+      member_id: loan.member_id,
+      member_name: loan.member_name,
+      loan_id: loanId,
+      period_month: formatDate_(new Date()).substring(0, 7),
+      amount: round2_(loan.principal_amount),
+      flow_direction: 'OUT',
+      payment_method: 'TRANSFER',
+      slip_ref_no: '',
+      slip_url: '',
+      bank_account_info: '',
+      ocr_raw_text: '',
+      description: 'เบิกจ่ายเงินกู้ตามสัญญา ' + loanId,
+      status: 'Approved',
+      verified_by: admin.member_id + ' (' + admin.full_name + ')',
+      verified_at: now,
+      created_at: now
+    });
+  }
+
+  createNotification_({
+    title: decision === 'Active' ? 'คำขอกู้เงินได้รับการอนุมัติ' : 'คำขอกู้เงินไม่ได้รับอนุมัติ',
+    message: 'สัญญา ' + loanId + ' วงเงิน ' + Number(loan.principal_amount).toLocaleString() + ' บาท',
+    category: 'LOAN',
+    severity: decision === 'Active' ? 'SUCCESS' : 'WARNING',
+    target_role: 'Member',
+    target_member_id: loan.member_id,
+    related_id: loanId
+  });
+
+  sendWebhooks_((decision === 'Active' ? '💰 *อนุมัติจ่ายเงินกู้แล้ว*' : '❌ *ปฏิเสธคำขอกู้*') + '\nสัญญา: ' + loanId + '\nผู้กู้: ' + loan.member_name + '\nวงเงิน: ' + Number(loan.principal_amount).toLocaleString() + ' บาท');
+
+  writeAuditLog_({
+    actor_id: admin.member_id, actor_name: admin.full_name, actor_role: admin.role,
+    action: decision === 'Active' ? 'APPROVE' : 'REJECT',
+    module: 'Loans', target_id: loanId,
+    oldVal: { status: 'Pending' }, newVal: { status: decision },
+    summary: (decision === 'Active' ? 'อนุมัติเงินกู้ ' : 'ปฏิเสธเงินกู้ ') + loan.member_name
+  });
+
+  const updated = getAllRows_(SHEETS.LOANS).find(function (l) { return l.loan_id === loanId; });
+  return { loan: updated };
+}
+
+function handleRecordLoanPayment_(admin, p) {
+  const loanId = String(p.loan_id || '');
+  const principalPaid = round2_(Number(p.principal_paid || 0));
+  const interestPaid = round2_(Number(p.interest_paid || 0));
+  const penaltyPaid = round2_(Number(p.penalty_paid || 0));
+
+  if (principalPaid < 0 || interestPaid < 0 || penaltyPaid < 0 || (principalPaid + interestPaid + penaltyPaid) <= 0) {
+    throw appError_('ยอดชำระคืนไม่ถูกต้อง', 'INVALID_AMOUNT');
+  }
+  const loan = getAllRows_(SHEETS.LOANS).find(function (l) { return l.loan_id === loanId; });
+  if (!loan) throw appError_('ไม่พบสัญญากู้', 'NOT_FOUND');
+  if (loan.status !== 'Active') throw appError_('สัญญานี้ไม่ได้อยู่ในสถานะกำลังผ่อนชำระ', 'INVALID_STATUS');
+
+  const appliedPrincipal = Math.min(principalPaid, round2_(Number(loan.remaining_principal)));
+  const newRemaining = Math.max(0, round2_(Number(loan.remaining_principal) - appliedPrincipal));
+  const newPaidInst = Number(loan.paid_installments || 0) + 1;
+  const newStatus = newRemaining <= 0.01 ? 'Completed' : 'Active';
+  const now = nowIso_();
+  const txDate = sanitize_(p.tx_date || formatDate_(new Date()));
+  const nextDue = new Date(txDate + 'T00:00:00+07:00');
+  nextDue.setMonth(nextDue.getMonth() + 1);
+
+  updateRowByKey_(SHEETS.LOANS, 'loan_id', loanId, {
+    remaining_principal: newRemaining,
+    total_principal_paid: round2_(Number(loan.total_principal_paid || 0) + appliedPrincipal),
+    total_interest_paid: round2_(Number(loan.total_interest_paid || 0) + interestPaid),
+    paid_installments: newPaidInst,
+    status: newStatus,
+    due_date_next: newStatus === 'Completed' ? '' : formatDate_(nextDue)
+  });
+
+  const createdTxs = [];
+  const pushTx = function (type, amt, desc) {
+    if (amt <= 0) return;
+    const tx = {
+      tx_id: generateSeqId_('TX', SHEETS.TRANSACTIONS),
+      tx_date: txDate, tx_type: type, member_id: loan.member_id, member_name: loan.member_name,
+      loan_id: loanId, period_month: txDate.substring(0, 7), amount: amt, flow_direction: 'IN',
+      payment_method: 'TRANSFER', slip_ref_no: sanitize_(p.slip_ref_no || ''),
+      slip_url: sanitize_(p.slip_url || ''), bank_account_info: '', ocr_raw_text: '',
+      description: desc, status: 'Approved',
+      verified_by: admin.member_id + ' (' + admin.full_name + ')', verified_at: now, created_at: now
+    };
+    appendObject_(SHEETS.TRANSACTIONS, tx);
+    createdTxs.push(tx);
+  };
+
+  pushTx('LOAN_REPAY_PRINCIPAL', appliedPrincipal, 'ชำระคืนเงินต้น งวดที่ ' + newPaidInst + ' (' + loanId + ')');
+  pushTx('LOAN_REPAY_INTEREST', interestPaid, 'ชำระดอกเบี้ย งวดที่ ' + newPaidInst + ' (' + loanId + ')');
+  pushTx('LOAN_PENALTY', penaltyPaid, 'ค่าปรับล่าช้า งวดที่ ' + newPaidInst + ' (' + loanId + ')');
+
+  writeAuditLog_({
+    actor_id: admin.member_id, actor_name: admin.full_name, actor_role: admin.role,
+    action: 'UPDATE', module: 'Loans', target_id: loanId,
+    oldVal: { remaining_principal: loan.remaining_principal },
+    newVal: { remaining_principal: newRemaining, principalPaid: appliedPrincipal, interestPaid: interestPaid, penaltyPaid: penaltyPaid, status: newStatus },
+    summary: 'รับชำระคืนเงินกู้ ' + loanId + ' รวม ' + (appliedPrincipal + interestPaid + penaltyPaid).toLocaleString() + ' บาท'
+  });
+
+  return {
+    loan: getAllRows_(SHEETS.LOANS).find(function (l) { return l.loan_id === loanId; }),
+    transactions: createdTxs
+  };
+}
+
+// ============================================================================
+// 8. การแจ้งเตือน, Webhooks (Line OA & Telegram) และการตั้งค่าระบบ
+// ============================================================================
+
+function handleMarkNotificationRead_(user, p) {
+  const notifId = String(p.notif_id || '');
+  const n = getAllRows_(SHEETS.NOTIFICATIONS).find(function (x) { return x.notif_id === notifId; });
+  if (n) {
+    let arr = [];
+    try { arr = JSON.parse(n.read_by_json || '[]'); } catch (_) {}
+    if (arr.indexOf(user.member_id) === -1) {
+      arr.push(user.member_id);
+      updateRowByKey_(SHEETS.NOTIFICATIONS, 'notif_id', notifId, { read_by_json: JSON.stringify(arr) });
+    }
+  }
+  return { ok: true };
+}
+
+function handleMarkAllNotificationsRead_(user) {
+  const all = getAllRows_(SHEETS.NOTIFICATIONS);
+  all.forEach(function (n) {
+    let arr = [];
+    try { arr = JSON.parse(n.read_by_json || '[]'); } catch (_) {}
+    if (arr.indexOf(user.member_id) === -1) {
+      arr.push(user.member_id);
+      updateRowByKey_(SHEETS.NOTIFICATIONS, 'notif_id', n.notif_id, { read_by_json: JSON.stringify(arr) });
+    }
+  });
+  return { unreadCount: 0 };
+}
+
+function handleGetSettings_(user) {
+  if (user && user.role === 'Admin') {
+    return { settings: getMaskedAdminSettings_() };
+  }
+  return { settings: getPublicSettings_() };
+}
+
+function handleSaveSettings_(admin, p) {
+  const updates = p.settings || {};
+  const sheet = getSpreadsheet_().getSheetByName(SHEETS.SETTINGS);
+  const rows = getAllRows_(SHEETS.SETTINGS);
+  const existingMap = {};
+  rows.forEach(function (r, idx) { existingMap[r.setting_key] = { rowIdx: idx + 2, val: r.setting_value }; });
+
+  const now = nowIso_();
+  const changed = {};
+  Object.keys(updates).forEach(function (key) {
+    const newVal = String(updates[key] === null || updates[key] === undefined ? '' : updates[key]);
+    // หากผู้ใช้ไม่เปลี่ยนค่า secret (ยังเป็นค่า masked ••••••) ให้ข้าม
+    if (SECRET_SETTING_KEYS.indexOf(key) !== -1 && newVal === '••••••••') return;
+
+    if (existingMap[key]) {
+      if (String(existingMap[key].val) !== newVal) {
+        sheet.getRange(existingMap[key].rowIdx, 2).setValue(newVal);
+        sheet.getRange(existingMap[key].rowIdx, 5).setValue(now);
+        sheet.getRange(existingMap[key].rowIdx, 6).setValue(admin.member_id);
+        changed[key] = SECRET_SETTING_KEYS.indexOf(key) !== -1 ? '***UPDATED***' : newVal;
+      }
+    } else {
+      sheet.appendRow([key, newVal, 'GENERAL', 'Added from UI', now, admin.member_id]);
+      changed[key] = SECRET_SETTING_KEYS.indexOf(key) !== -1 ? '***UPDATED***' : newVal;
+    }
+  });
+
+  if (Object.keys(changed).length > 0) {
+    writeAuditLog_({
+      actor_id: admin.member_id, actor_name: admin.full_name, actor_role: admin.role,
+      action: 'SETTINGS_UPDATE', module: 'Settings', target_id: 'SYSTEM_SETTINGS',
+      oldVal: null, newVal: changed,
+      summary: 'อัปเดตการตั้งค่าระบบ (' + Object.keys(changed).join(', ') + ')'
+    });
+  }
+
+  return { settings: getMaskedAdminSettings_() };
+}
+
+function handleTestWebhook_(admin, p) {
+  const msg = '🔔 ทดสอบการแจ้งเตือนจากระบบกองทุนรุ่น\nดำเนินการโดย: ' + admin.full_name + '\nเวลา: ' + Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
+  return sendWebhooks_(msg, true);
+}
+
+function sendWebhooks_(message, includeDetails) {
+  const settings = getSettingsMap_();
+  const res = { line: 'skipped', telegram: 'skipped' };
+
+  // LINE OA Messaging API (Push Message)
+  if (settings.line_channel_access_token && settings.line_target_group_id) {
+    try {
+      const resp = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', {
+        method: 'post',
+        contentType: 'application/json',
+        headers: { Authorization: 'Bearer ' + settings.line_channel_access_token },
+        payload: JSON.stringify({
+          to: settings.line_target_group_id,
+          messages: [{ type: 'text', text: message.replace(/\*/g, '') }]
+        }),
+        muteHttpExceptions: true
+      });
+      res.line = resp.getResponseCode() === 200 ? 'ok' : ('HTTP ' + resp.getResponseCode());
+    } catch (e) {
+      res.line = includeDetails ? e.message : 'error';
+    }
+  }
+
+  // Telegram Bot API
+  if (settings.telegram_bot_token && settings.telegram_chat_id) {
+    try {
+      const resp = UrlFetchApp.fetch('https://api.telegram.org/bot' + settings.telegram_bot_token + '/sendMessage', {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify({
+          chat_id: settings.telegram_chat_id,
+          text: message,
+          parse_mode: 'Markdown'
+        }),
+        muteHttpExceptions: true
+      });
+      res.telegram = resp.getResponseCode() === 200 ? 'ok' : ('HTTP ' + resp.getResponseCode());
+    } catch (e) {
+      res.telegram = includeDetails ? e.message : 'error';
+    }
+  }
+  return res;
+}
+
+// ============================================================================
+// 9. Google Drive Upload, OCR Proxy (Gemini Optional) และ Backup
+// ============================================================================
+
+function handleUploadFile_(p, token) {
+  const allowedPublicCategories = ['profile', 'idcard'];
+  const category = String(p.category || 'profile');
+  if (allowedPublicCategories.indexOf(category) === -1) {
+    requireAuth_(token); // slip / asset ต้อง login แล้วเท่านั้น
+  }
+
+  const base64Data = String(p.base64 || '');
+  const mimeType = String(p.mimeType || 'image/jpeg');
+  const fileName = sanitize_(p.fileName || ('upload_' + Date.now() + '.jpg'));
+  if (!base64Data) throw appError_('ไม่พบข้อมูลไฟล์สำหรับอัปโหลด', 'MISSING_FILE');
+
+  // ตัด prefix data:image/...;base64,
+  const rawBase64 = base64Data.indexOf(',') !== -1 ? base64Data.split(',')[1] : base64Data;
+  const blob = Utilities.newBlob(Utilities.base64Decode(rawBase64), mimeType, fileName);
+
+  const folders = ensureDriveFolders_();
+  let targetFolderId = folders.profilesId;
+  if (category === 'slip') targetFolderId = folders.slipsId;
+  else if (category === 'asset') targetFolderId = folders.assetsId;
+  else if (category === 'idcard') targetFolderId = folders.idCardsId;
+
+  const folder = DriveApp.getFolderById(targetFolderId);
+  const file = folder.createFile(blob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+  const fileId = file.getId();
+  // URL Thumbnail ที่เสถียรกว่าสำหรับแสดงในแท็ก <img>
+  const url = 'https://drive.google.com/thumbnail?id=' + fileId + '&sz=w1200';
+  return { fileId: fileId, url: url, name: fileName };
+}
+
+function handleOcrGemini_(p) {
+  const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (!apiKey) {
+    return { ok: false, reason: 'NO_API_KEY', message: 'ไม่ได้ตั้งค่า GEMINI_API_KEY ใน Script Properties (ระบบจะใช้ Tesseract.js ฝั่งผู้ใช้แทน)' };
+  }
+  const base64Data = String(p.base64 || '');
+  const mimeType = String(p.mimeType || 'image/jpeg');
+  const rawBase64 = base64Data.indexOf(',') !== -1 ? base64Data.split(',')[1] : base64Data;
+  const prompt = p.mode === 'slip'
+    ? 'อ่านสลิปโอนเงินนี้และตอบกลับเป็น JSON เท่านั้น: {"amount": ตัวเลข, "date": "YYYY-MM-DD", "ref_no": "รหัสอ้างอิง", "bank": "ชื่อธนาคาร/บัญชี"}'
+    : 'อ่านบัตรประชาชนไทยนี้และตอบกลับเป็น JSON เท่านั้น: {"id_card": "13หลัก", "prefix": "คำนำหน้า", "full_name": "ชื่อ นามสกุล", "birth_date": "YYYY-MM-DD", "address": "ที่อยู่"}';
+
+  const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=' + apiKey;
+  const resp = UrlFetchApp.fetch(endpoint, {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify({
+      contents: [{
+        parts: [
+          { text: prompt },
+          { inlineData: { mimeType: mimeType, data: rawBase64 } }
+        ]
+      }]
+    }),
+    muteHttpExceptions: true
+  });
+
+  if (resp.getResponseCode() !== 200) {
+    return { ok: false, reason: 'API_ERROR', message: 'Gemini Vision HTTP ' + resp.getResponseCode() };
+  }
+  const body = JSON.parse(resp.getContentText());
+  const text = (((body.candidates || [])[0] || {}).content || {}).parts[0].text || '{}';
+  const cleaned = text.replace(/```json|```/g, '').trim();
+  return { ok: true, parsed: JSON.parse(cleaned) };
+}
+
+function handleBackupDatabase_(admin) {
+  const ss = getSpreadsheet_();
+  const folders = ensureDriveFolders_();
+  const stamp = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyyMMdd_HHmmss');
+  const backupName = 'AlumniFund_Backup_' + stamp;
+
+  const originalFile = DriveApp.getFileById(ss.getId());
+  const backupFolder = DriveApp.getFolderById(folders.backupsId);
+  const copy = originalFile.makeCopy(backupName, backupFolder);
+
+  let totalRows = 0;
+  Object.keys(SHEETS).forEach(function (k) {
+    const sh = ss.getSheetByName(SHEETS[k]);
+    if (sh) totalRows += Math.max(0, sh.getLastRow() - 1);
+  });
+
+  const backupRecord = {
+    backup_id: generateSeqId_('BKP', SHEETS.BACKUP_LOGS),
+    file_name: backupName,
+    file_id: copy.getId(),
+    file_url: copy.getUrl(),
+    folder_url: backupFolder.getUrl(),
+    triggered_by: admin.full_name + ' (' + admin.member_id + ')',
+    size_info: Object.keys(SHEETS).length + ' แผ่นงาน / ' + totalRows + ' รายการข้อมูล',
+    created_at: nowIso_()
+  };
+  appendObject_(SHEETS.BACKUP_LOGS, backupRecord);
+
+  // อัปเดตเวลาสำรองล่าสุดใน Settings
+  handleSaveSettings_(admin, { settings: { last_backup_at: backupRecord.created_at } });
+
+  createNotification_({
+    title: 'สำรองข้อมูลลง Google Drive สำเร็จ',
+    message: 'ไฟล์ ' + backupName + ' (' + backupRecord.size_info + ')',
+    category: 'BACKUP',
+    severity: 'INFO',
+    target_role: 'Admin',
+    related_id: backupRecord.backup_id
+  });
+
+  writeAuditLog_({
+    actor_id: admin.member_id, actor_name: admin.full_name, actor_role: admin.role,
+    action: 'BACKUP', module: 'Backup', target_id: backupRecord.backup_id,
+    oldVal: null, newVal: backupRecord,
+    summary: 'สำรองข้อมูลทั้งระบบไปที่ Google Drive: ' + backupName
+  });
+
+  return { backup: backupRecord };
+}
+
+function handleGetBackupHistory_(user) {
+  const logs = getAllRows_(SHEETS.BACKUP_LOGS).sort(function (a, b) {
+    return String(b.created_at).localeCompare(String(a.created_at));
+  });
+  return { backups: logs };
+}
+
+function handleGetAuditLogs_(user, p) {
+  const limit = Math.min(300, Number((p && p.limit) || 150));
+  const logs = getAllRows_(SHEETS.AUDIT_LOGS).sort(function (a, b) {
+    return String(b.timestamp).localeCompare(String(a.timestamp));
+  }).slice(0, limit);
+  return { logs: logs };
+}
+
+// ============================================================================
+// 10. Utility Helpers
+// ============================================================================
+
+function getSpreadsheet_() {
+  return SpreadsheetApp.getActiveSpreadsheet();
+}
+
+function ensureDriveFolders_() {
+  const rootName = 'Alumni_Fund_Storage';
+  let rootIter = DriveApp.getFoldersByName(rootName);
+  const root = rootIter.hasNext() ? rootIter.next() : DriveApp.createFolder(rootName);
+
+  const sub = function (name) {
+    const it = root.getFoldersByName(name);
+    return it.hasNext() ? it.next().getId() : root.createFolder(name).getId();
+  };
+
+  return {
+    rootId: root.getId(),
+    profilesId: sub('Profiles'),
+    slipsId: sub('Slips'),
+    assetsId: sub('Assets'),
+    idCardsId: sub('IDCards'),
+    backupsId: sub('Backups')
+  };
+}
+
+function getAllRows_(sheetName) {
+  const sheet = getSpreadsheet_().getSheetByName(sheetName);
+  if (!sheet || sheet.getLastRow() <= 1) return [];
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0];
+  const out = [];
+  for (let i = 1; i < data.length; i++) {
+    const obj = {};
+    let hasValue = false;
+    for (let j = 0; j < headers.length; j++) {
+      let v = data[i][j];
+      if (v instanceof Date) {
+        v = Utilities.formatDate(v, 'Asia/Bangkok', headers[j].indexOf('date') !== -1 && headers[j].indexOf('_at') === -1 ? 'yyyy-MM-dd' : "yyyy-MM-dd'T'HH:mm:ss+07:00");
+      }
+      if (v !== '' && v !== null && v !== undefined) hasValue = true;
+      obj[headers[j]] = v;
+    }
+    if (hasValue) out.push(obj);
+  }
+  return out;
+}
+
+function appendObject_(sheetName, obj) {
+  const sheet = getSpreadsheet_().getSheetByName(sheetName);
+  const headers = SCHEMA[sheetName];
+  const row = headers.map(function (h) {
+    return obj[h] !== undefined && obj[h] !== null ? obj[h] : '';
+  });
+  sheet.appendRow(row);
+}
+
+function updateRowByKey_(sheetName, keyCol, keyVal, updates) {
+  const sheet = getSpreadsheet_().getSheetByName(sheetName);
+  const headers = SCHEMA[sheetName];
+  const data = sheet.getDataRange().getValues();
+  const keyIdx = headers.indexOf(keyCol);
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][keyIdx]) === String(keyVal)) {
+      Object.keys(updates).forEach(function (k) {
+        const colIdx = headers.indexOf(k);
+        if (colIdx !== -1) {
+          sheet.getRange(i + 1, colIdx + 1).setValue(updates[k]);
+        }
+      });
+      return true;
+    }
+  }
+  return false;
+}
+
+function findMemberByEmail_(email) {
+  const lower = String(email || '').toLowerCase();
+  return getAllRows_(SHEETS.MEMBERS).find(function (m) {
+    return String(m.email).toLowerCase() === lower;
+  }) || null;
+}
+
+function findMemberById_(id) {
+  return getAllRows_(SHEETS.MEMBERS).find(function (m) {
+    return String(m.member_id) === String(id);
+  }) || null;
+}
+
+function sanitizeMember_(m, includePrivate) {
+  const base = {
+    member_id: m.member_id,
+    prefix: m.prefix,
+    full_name: m.full_name,
+    nickname: m.nickname,
+    id_card_masked: m.id_card_masked,
+    occupation: m.occupation,
+    workplace: m.workplace,
+    photo_url: m.photo_url,
+    role: m.role,
+    status: m.status,
+    total_contribution: Number(m.total_contribution || 0),
+    created_at: m.created_at,
+    last_login_at: m.last_login_at
+  };
+  if (includePrivate) {
+    base.birth_date = m.birth_date;
+    base.address = m.address;
+    base.phone = m.phone;
+    base.email = m.email;
+    base.line_id = m.line_id;
+    base.emergency_contact = m.emergency_contact;
+    base.beneficiary = m.beneficiary;
+  }
+  return base;
+}
+
+function getSettingsMap_() {
+  const map = {};
+  getAllRows_(SHEETS.SETTINGS).forEach(function (r) {
+    map[r.setting_key] = String(r.setting_value === undefined ? '' : r.setting_value);
+  });
+  return map;
+}
+
+function getPublicSettings_() {
+  const all = getSettingsMap_();
+  SECRET_SETTING_KEYS.forEach(function (k) { delete all[k]; });
+  delete all.line_target_group_id;
+  delete all.telegram_chat_id;
+  delete all.slip_api_url;
+  return all;
+}
+
+function getMaskedAdminSettings_() {
+  const all = getSettingsMap_();
+  SECRET_SETTING_KEYS.forEach(function (k) {
+    if (all[k]) all[k] = '••••••••';
+  });
+  return all;
+}
+
+function computeKpis_(members, txs, loans, settings) {
+  let totalIn = 0;
+  let totalOut = 0;
+  const curMonth = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM');
+  const paidThisMonth = {};
+
+  txs.forEach(function (t) {
+    if (t.status !== 'Approved') return;
+    const amt = Number(t.amount || 0);
+    if (t.flow_direction === 'IN') totalIn += amt;
+    else totalOut += amt;
+    if (t.tx_type === 'CONTRIBUTION' && String(t.period_month) === curMonth) {
+      paidThisMonth[t.member_id] = true;
+    }
+  });
+
+  let outstandingLoans = 0;
+  let activeLoanCount = 0;
+  loans.forEach(function (l) {
+    if (l.status === 'Active') {
+      outstandingLoans += Number(l.remaining_principal || 0);
+      activeLoanCount++;
+    }
+  });
+
+  let activeMembers = 0;
+  let pendingMembers = 0;
+  let unpaidCount = 0;
+  members.forEach(function (m) {
+    if (m.status === 'Active') {
+      activeMembers++;
+      if (!paidThisMonth[m.member_id]) unpaidCount++;
+    } else if (m.status === 'Pending') {
+      pendingMembers++;
+    }
+  });
+
+  const stdContribution = Number(settings.monthly_contribution || 500);
+  return {
+    netBalance: round2_(totalIn - totalOut),
+    totalIn: round2_(totalIn),
+    totalOut: round2_(totalOut),
+    outstandingLoans: round2_(outstandingLoans),
+    activeLoanCount: activeLoanCount,
+    totalMembers: members.length,
+    activeMembers: activeMembers,
+    pendingMembers: pendingMembers,
+    unpaidMemberCount: unpaidCount,
+    overdueContributionTotal: round2_(unpaidCount * stdContribution),
+    pendingSlipCount: txs.filter(function (t) { return t.status === 'Pending'; }).length
+  };
+}
+
+function buildMonthlyChart_(txs, monthsCount) {
+  const labels = [];
+  const income = [];
+  const expense = [];
+  const now = new Date();
+  for (let i = monthsCount - 1; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const key = Utilities.formatDate(d, 'Asia/Bangkok', 'yyyy-MM');
+    labels.push(formatThaiShortMonth_(d));
+    let inc = 0;
+    let exp = 0;
+    txs.forEach(function (t) {
+      if (t.status === 'Approved' && String(t.tx_date).substring(0, 7) === key) {
+        if (t.flow_direction === 'IN') inc += Number(t.amount || 0);
+        else exp += Number(t.amount || 0);
+      }
+    });
+    income.push(round2_(inc));
+    expense.push(round2_(exp));
+  }
+  return { labels: labels, income: income, expense: expense };
+}
+
+function createNotification_(opts) {
+  appendObject_(SHEETS.NOTIFICATIONS, {
+    notif_id: generateSeqId_('NTF', SHEETS.NOTIFICATIONS),
+    title: sanitize_(opts.title || ''),
+    message: sanitize_(opts.message || ''),
+    category: opts.category || 'SYSTEM',
+    severity: opts.severity || 'INFO',
+    target_role: opts.target_role || 'ALL',
+    target_member_id: opts.target_member_id || '',
+    read_by_json: '[]',
+    related_id: opts.related_id || '',
+    created_at: nowIso_()
+  });
+}
+
+function writeAuditLog_(opts) {
+  appendObject_(SHEETS.AUDIT_LOGS, {
+    log_id: generateSeqId_('LOG', SHEETS.AUDIT_LOGS),
+    timestamp: nowIso_(),
+    actor_id: opts.actor_id || 'SYSTEM',
+    actor_name: opts.actor_name || 'SYSTEM',
+    actor_role: opts.actor_role || 'SYSTEM',
+    action: opts.action || 'UPDATE',
+    module: opts.module || 'System',
+    target_id: opts.target_id || '',
+    old_value_json: opts.oldVal ? JSON.stringify(opts.oldVal) : '',
+    new_value_json: opts.newVal ? JSON.stringify(opts.newVal) : '',
+    summary: sanitize_(opts.summary || '')
+  });
+}
+
+function generateSeqId_(prefix, sheetName) {
+  const year = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy');
+  const count = getAllRows_(sheetName).length + 1;
+  const rand = Math.floor(10 + Math.random() * 89);
+  return prefix + '-' + year + '-' + String(count).padStart(4, '0') + rand;
+}
+
+function sha256Hex_(input) {
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(input), Utilities.Charset.UTF_8);
+  return digest.map(function (b) {
+    const v = (b < 0 ? b + 256 : b).toString(16);
+    return v.length === 1 ? '0' + v : v;
+  }).join('');
+}
+
+function hashPassword_(password, salt) {
+  return sha256Hex_(String(salt) + ':' + String(password));
+}
+
+function randomHex_(len) {
+  return sha256Hex_(Utilities.getUuid() + Date.now() + Math.random()).substring(0, len);
+}
+
+function maskIdCard_(raw) {
+  const d = String(raw || '').replace(/\D/g, '');
+  if (d.length !== 13) return d;
+  return d[0] + '-' + d.substring(1, 5) + '-XXXXX-' + d.substring(10, 12) + '-' + d[12];
+}
+
+function isValidThaiId_(id) {
+  const d = String(id || '').replace(/\D/g, '');
+  if (d.length !== 13) return false;
+  let sum = 0;
+  for (let i = 0; i < 12; i++) sum += parseInt(d[i], 10) * (13 - i);
+  const check = (11 - (sum % 11)) % 10;
+  return check === parseInt(d[12], 10);
+}
+
+function nowIso_() {
+  return new Date().toISOString();
+}
+
+function formatDate_(d) {
+  return Utilities.formatDate(d, 'Asia/Bangkok', 'yyyy-MM-dd');
+}
+
+function formatThaiMonth_(d) {
+  const months = ['มกราคม','กุมภาพันธ์','มีนาคม','เมษายน','พฤษภาคม','มิถุนายน','กรกฎาคม','สิงหาคม','กันยายน','ตุลาคม','พฤศจิกายน','ธันวาคม'];
+  return months[d.getMonth()] + ' พ.ศ. ' + (d.getFullYear() + 543);
+}
+
+function formatThaiShortMonth_(d) {
+  const months = ['ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.','ต.ค.','พ.ย.','ธ.ค.'];
+  return months[d.getMonth()] + ' ' + String(d.getFullYear() + 543).slice(-2);
+}
+
+function round2_(n) {
+  return Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+}
+
+function sanitize_(s) {
+  return String(s === null || s === undefined ? '' : s).trim();
+}
+
+function escapeHtml_(str) {
+  return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function appError_(message, code) {
+  const err = new Error(message);
+  err.code = code || 'APP_ERROR';
+  return err;
+}
